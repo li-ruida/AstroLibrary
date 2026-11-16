@@ -102,6 +102,7 @@ siril_*
 *.[wW][eE][bB][pP]
 *.[aA][vV][iI][fF]
 *.[gG][iI][fF]
+!/tests/fixtures/oriented-exif.tif
 !/packaging/AppIcon.png
 !/macapp/Resources/Assets.xcassets/**/*.png
 !/docs/screenshots/*.jpg

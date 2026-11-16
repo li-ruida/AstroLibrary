@@ -19,6 +19,15 @@ const state = {
   filters: { target: "all", device: "all", tag: "all", rating: "all", dateFrom: "", dateTo: "", sort: "capture_desc" },
   query: "",
   viewMode: "grid",
+  imageFit: "contain",
+  columns: "auto",
+  rows: "auto",
+  captionSize: "auto",
+  pageSize: 60,
+  libraryRequest: 0,
+  galleryPage: 0,
+  pageScope: "",
+  hasLibrary: false,
   r2Timer: null,
   workspace: "all",
   workflows: {},
@@ -28,6 +37,9 @@ const state = {
   detailsRequest: 0,
   fitsOptions: new Map(),
 };
+const { compareCapture, imagePriority, mergeGalleryItems, photoRating, ratingSort, compareRatings, workflow,
+  sourceItems, preferredItems, galleryItems, galleryFacets, visibleItems, sortedItems } = createGalleryModel(state);
+const stageLabels = { todo: "待处理", processing: "处理中", done: "已完成" };
 const $ = (selector) => document.querySelector(selector);
 
 function fitsOptionKey(item) { return `${state.settings?.source || ""}|${item.url}`; }
@@ -37,16 +49,25 @@ function fitsOptions(item) {
 }
 
 function previewUrl(item) {
-  if (item.kind !== "raw") return item.url;
+  if (item.kind !== "raw") {
+    return ["tif", "tiff"].includes(item.extension) ? photoRendition(item, "display") : item.url;
+  }
   const options = fitsOptions(item);
   const query = new URLSearchParams({mode: options.mode, black: String(options.black), brightness: String(options.brightness), neutralize: options.neutralize ? "1" : "0"});
   return `${item.url}${item.url.includes("?") ? "&" : "?"}${query}`;
 }
 
+function photoRendition(item, variant) {
+  return item.url + (item.url.includes("?") ? "&" : "?") + "preview=" + variant;
+}
+
+function thumbnailUrl(item) {
+  return item.kind === "photo" ? photoRendition(item, "thumb") : previewUrl(item);
+}
+
 function syncFitsControls(item) {
   const isFits = item.kind === "raw";
   $("#fits-controls").hidden = !isFits;
-  $("#lightbox").classList.toggle("has-fits-controls", isFits);
   if (!isFits) return;
   const options = fitsOptions(item);
   $("#fits-mode").value = options.mode;
@@ -62,15 +83,21 @@ function updateFitsPreview() {
   if (!item || item.kind !== "raw") return;
   state.fitsOptions.set(fitsOptionKey(item), {mode: $("#fits-mode").value, black: Number($("#fits-black").value), brightness: Number($("#fits-brightness").value), neutralize: $("#fits-neutralize").checked});
   const url = previewUrl(item);
+  $("#preview-status").hidden = false;
+  $("#preview-status").textContent = "正在更新 FITS 预览…";
   // Use the same per-image adjustment in cards, details, SUB and the lightbox.
   document.querySelectorAll("img").forEach((img) => {
-    if (img.getAttribute("src")?.split("?")[0] === item.url.split("?")[0]) {
+    if (img.src && new URL(img.src).pathname === new URL(item.url, location.href).pathname) {
       img.hidden = false;
       img.parentElement.querySelector(".preview-error")?.remove();
       img.src = url;
     }
   });
   syncFitsControls(item);
+}
+
+function captureSourceLabel(item) {
+  return ({ fits: "FITS 头记录", exif: "相机 EXIF", "exif-local": "相机 EXIF · 按本机时区解读", filename: "文件名推断", modified: "文件修改时间" })[item.captureTimeSource] || "时间来源未知";
 }
 
 function formatBytes(bytes) {
@@ -89,32 +116,6 @@ function updateSectionTitle() {
   $("#section-title").textContent = state.workspace !== "all" ? ({ favorites: "收藏", todo: "待处理", processing: "处理中", done: "已完成" }[state.workspace]) : target === "all" ? "全部照片" : target === "recent" ? "最近拍摄" : target;
 }
 
-function imagePriority(item) {
-  return item.kind === "raw" ? 0 : item.isEdited ? 1 : 2;
-}
-
-function mergeGalleryItems(items) {
-  if (!state.mergeTargets) return items;
-  const grouped = new Map();
-  items.forEach((item) => {
-    const current = grouped.get(item.category);
-    if (!current || (ratingSort() ? compareRatings(item, current) < 0 :
-        imagePriority(item) < imagePriority(current) || (imagePriority(item) === imagePriority(current) && item.capturedAt > current.capturedAt))) {
-      grouped.set(item.category, item);
-    }
-  });
-  return [...grouped.values()];
-}
-
-function photoRating(item) { return Number.isInteger(item?.rating) && item.rating >= 1 && item.rating <= 5 ? item.rating : 0; }
-function ratingSort() { return ["rating_desc", "rating_asc"].includes(state.filters.sort); }
-function compareRatings(a, b) {
-  const x = photoRating(a), y = photoRating(b);
-  if (!x && y) return 1;
-  if (x && !y) return -1;
-  return (state.filters.sort === "rating_asc" ? x - y : y - x)
-    || imagePriority(a) - imagePriority(b) || b.capturedAt.localeCompare(a.capturedAt) || a.id.localeCompare(b.id);
-}
 function ratingLabel(value) { return value ? `${value} 星` : "未评分"; }
 function ratingEditor(item) {
   const rating = photoRating(item);
@@ -142,78 +143,20 @@ async function saveRating(item, value) {
   }
 }
 
-function workflow(item) {
-  const key = item.category.split(" - ", 1)[0].trim();
-  return state.workflows[key] || { favorite: false, stage: "todo", notes: "" };
-}
-const stageLabels = { todo: "待处理", processing: "处理中", done: "已完成" };
-
-function sourceItems() {
-  const originals = state.items.filter((item) => ["photo", "raw"].includes(item.kind));
-  return state.galleryMode === "source" ? originals : state.galleryMode === "edited" ? state.editedItems : [...state.editedItems, ...originals];
-}
-function preferredItems(items) {
-  if (state.galleryMode === "auto" && !ratingSort()) {
-    const best = new Map();
-    items.forEach((item) => best.set(item.category, Math.min(best.get(item.category) ?? Infinity, imagePriority(item))));
-    items = items.filter((item) => imagePriority(item) === best.get(item.category));
-  }
-  return mergeGalleryItems(items);
-}
-function galleryItems() { return preferredItems(sourceItems()); }
-
-function galleryFacets() {
-  const counts = { targets: new Map(), devices: new Map(), tags: new Map() };
-  for (const item of sourceItems()) {
-    for (const [facet, values] of [["targets", [item.category]], ["devices", [item.device]], ["tags", item.tags || []]]) {
-      for (const value of values) {
-        if (value) counts[facet].set(value, (counts[facet].get(value) || 0) + 1);
-      }
-    }
-  }
-  return Object.fromEntries(Object.entries(counts).map(([name, entries]) => [name,
-    [...entries].sort(([a], [b]) => a.localeCompare(b, "zh-CN")).map(([value, count]) => ({ value, count }))]));
-}
-
-function visibleItems() {
-  const query = state.query.trim().toLowerCase();
-  const filtered = sourceItems().filter((item) => {
-    const w = workflow(item);
-    const workspaceMatch = state.workspace === "all" || (state.workspace === "favorites" ? w.favorite : w.stage === state.workspace);
-    const targetMatch = ["all", "recent"].includes(state.filters.target) || item.category === state.filters.target;
-    const deviceMatch = state.filters.device === "all" || item.device === state.filters.device;
-    const tagMatch = state.filters.tag === "all" || (item.tags || []).includes(state.filters.tag);
-    const ratingMatch = !state.filters.rating || state.filters.rating === "all" || (state.filters.rating === "0" ? !photoRating(item) : photoRating(item) >= Number(state.filters.rating));
-    const fromMatch = !state.filters.dateFrom || item.captureDate >= state.filters.dateFrom;
-    const toMatch = !state.filters.dateTo || item.captureDate <= state.filters.dateTo;
-    const searchMatch = !query || `${item.name} ${item.category} ${item.device} ${item.captureDate} ${item.extension} ${(item.tags || []).join(" ")} ${w.notes}`.toLowerCase().includes(query);
-    return workspaceMatch && targetMatch && deviceMatch && tagMatch && ratingMatch && fromMatch && toMatch && searchMatch;
-  });
-  const items = preferredItems(filtered);
-  return state.filters.target === "recent" ? items.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt)).slice(0, 10) : items;
-}
-
-function sortedItems(items) {
-  const milkyWayPriority = (item) => /^milky[\s_-]*way/i.test(String(item.category || "").trim()) ? 1 : 0;
-  const direction = state.filters.sort === "capture_asc" ? 1 : -1;
-  return [...items].sort((a, b) => {
-    const targetPriority = milkyWayPriority(a) - milkyWayPriority(b);
-    if (targetPriority) return targetPriority;
-    if (ratingSort()) return compareRatings(a, b);
-    if (state.filters.sort === "target") return a.category.localeCompare(b.category, "zh-CN") || imagePriority(a) - imagePriority(b) || b.capturedAt.localeCompare(a.capturedAt);
-    if (state.filters.sort === "device") return a.device.localeCompare(b.device, "zh-CN") || imagePriority(a) - imagePriority(b) || b.capturedAt.localeCompare(a.capturedAt);
-    return imagePriority(a) - imagePriority(b) || direction * a.capturedAt.localeCompare(b.capturedAt);
-  });
-}
-
 function renderSidebar() {
   const photos = galleryItems();
   $("#all-count").textContent = photos.length;
   $("#recent-count").textContent = Math.min(photos.length, 10);
-  const counts = {};
-  photos.forEach((item) => { counts[item.category] = (counts[item.category] || 0) + 1; });
-  $("#target-list").innerHTML = Object.entries(counts).sort(([a], [b]) => a.localeCompare(b, "zh-CN")).map(([name, count]) => `
-    <button class="nav-item ${state.filters.target === name ? "is-active" : ""}" data-target="${escapeHtml(name)}"><img class="nav-thumb" src="${escapeHtml(previewUrl(photos.find((item) => item.category === name) || {url: ""}))}" alt="" loading="lazy" /><span>${escapeHtml(name)}</span><b>${count}</b></button>`).join("");
+  const targetsByName = new Map();
+  for (const item of photos) {
+    targetsByName.set(item.category, (targetsByName.get(item.category) || 0) + 1);
+  }
+  $("#target-list").innerHTML = [...targetsByName].sort(([a], [b]) => a.localeCompare(b, "zh-CN")).map(([name, count]) => `
+    <button class="nav-item" data-target="${escapeHtml(name)}"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#icon-target"/></svg><span>${escapeHtml(name)}</span><b>${count}</b></button>`).join("");
+  const sessions = Object.values(state.subCollections).sort((a, b) => a.target.localeCompare(b.target, "zh-CN"));
+  $("#sub-navigation").hidden = !sessions.length;
+  $("#sub-target").innerHTML = '<option value="">按拍摄目标浏览…</option>' + sessions.map(c =>
+    `<option value="${escapeHtml(c.target)}">${escapeHtml(c.target)} · ${c.photos + c.raw} 张</option>`).join("");
   document.querySelectorAll(".nav-item[data-target]").forEach((button) => {
     button.classList.toggle("is-active", state.workspace === "all" && button.dataset.target === state.filters.target);
   });
@@ -224,8 +167,8 @@ function renderSidebar() {
   });
 }
 
-function renderFilters(facets) {
-  facets = galleryFacets();
+function renderFilters() {
+  const facets = galleryFacets();
   const fill = (selector, firstLabel, entries) => {
     const select = $(selector);
     const current = select.value || "all";
@@ -234,7 +177,7 @@ function renderFilters(facets) {
   };
   const targetSelect = $("#target-filter");
   const targetEntries = state.mergeTargets
-    ? galleryItems().reduce((entries, item) => entries.some((entry) => entry.value === item.category) ? entries : [...entries, { value: item.category, count: 1 }], [])
+    ? facets.targets.map(entry => ({ value: entry.value, count: 1 }))
     : (facets.targets || []);
   const targetValues = targetEntries.map((entry) => entry.value);
   const allowedTargets = ["all", "recent", ...targetValues];
@@ -245,7 +188,6 @@ function renderFilters(facets) {
   fill("#tag-filter", "全部标签", facets.tags || []);
   state.filters.device = $("#device-filter").value;
   state.filters.tag = $("#tag-filter").value;
-  $("#gallery-mode").value = state.galleryMode;
   $("#merge-targets").checked = state.mergeTargets;
   $("#target-filter").value = state.filters.target;
   $("#device-filter").value = state.filters.device;
@@ -265,23 +207,40 @@ function renderAccess(library = state) {
   const needsHelp = !hasAlternatePhotos && (!status.accessible || !status.mediaCount);
   banner.hidden = !needsHelp;
   if (!needsHelp) return;
-  const permission = status.permissionRequired || (status.path || "").includes("/Library/Containers/");
-  $("#access-title").textContent = permission ? `需要 macOS 授权访问${label}` : status.exists ? `${label}已连接，但没有发现照片` : `请选择有效的${label}`;
-  $("#access-message").textContent = permission ? "请点击“选择目录”，在弹出的 macOS 文件夹选择器中选择你自己的照片文件夹；选择一次后会记住权限。若仍被阻止，请在系统设置 → 隐私与安全性中允许 AstroLibrary 访问文件。" : `当前路径：${status.path || "未设置"}。你可以重新扫描，或在设置中选择/填写目录。`;
+  const title = $("#access-title"), message = $("#access-message");
+  if (status.permissionRequired) {
+    title.textContent = `需要授权访问${label}`;
+    message.textContent = "重新选择文件夹，或在系统设置的“隐私与安全性”中检查文件访问权限。";
+  } else if (status.accessible) {
+    title.textContent = `${label}中没有可展示的照片`;
+    message.textContent = "支持 FIT、FITS、JPG、PNG 和 TIFF。添加图片后可重新扫描。";
+  } else {
+    title.textContent = status.path ? `无法读取${label}` : `选择${label}`;
+    message.textContent = status.path ? `${status.path} · ${status.reason || "请检查磁盘连接或重新选择目录"}` : "选择存有观测图像的文件夹，子目录会一起扫描。";
+  }
 }
 
 function renderScan(scan = {}) {
   const status = $("#library-status");
   if (!status) return;
   const at = scan.lastScanAt ? new Date(scan.lastScanAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
-  const label = scan.cached ? "缓存结果 · " + at : "刚刚扫描 · " + (scan.durationMs || 0) + " ms";
-  status.innerHTML = '<span class="status-dot"></span><span>' + escapeHtml(label) + '</span>';
+  const label = scan.lastScanAt ? "上次扫描 " + at : "准备扫描";
+  status.replaceChildren();
+  const dot = document.createElement("span");
+  dot.className = "status-dot";
+  status.append(dot, label);
   status.title = scan.lastScanAt ? "最近扫描：" + scan.lastScanAt : "尚未完成扫描";
 }
 
 function renderHero(stats) {
-  const targets = new Set([...state.items, ...state.editedItems].map((item) => item.category));
-  $("#library-summary").innerHTML = `<span><strong>${targets.size}</strong> 个目标</span><i>/</i><span><strong>${stats.photos || 0}</strong> 张原始成片</span><i>/</i><span><strong>${stats.raw || 0}</strong> 个 FITS</span><i>/</i><span><strong>${stats.editedPhotos || 0}</strong> 张精选成片</span>`;
+  const targets = new Set([...state.items, ...state.editedItems].map(item => item.category).concat(Object.keys(state.subCollections)));
+  const metrics = [[targets.size, "拍摄目标"], [(stats.raw || 0) + (stats.subRaw || 0), "FITS 文件"], [(stats.photos || 0) + (stats.subPhotos || 0), "普通照片"], [stats.editedPhotos || 0, "精选成片"]];
+  $("#library-summary").innerHTML = metrics.map(([value, label]) => `<span class="summary-metric"><span>${label}</span> <strong>${Number(value).toLocaleString()}</strong></span>`).join("");
+  const status = state.galleryMode === "edited" ? state.editedStatus : state.sourceStatus;
+  const path = status?.path || state.settings?.libraryPath || state.settings?.source || "";
+  const shortPath = path.split("/").filter(Boolean).slice(-2).join(" / ") || path;
+  $("#library-location").textContent = path ? shortPath + (status?.accessible === false ? " · 目录离线" : "") : "选择一个目录，开始整理观测记录";
+  $("#library-location").title = path;
 }
 
 function resetFilters() {
@@ -289,34 +248,138 @@ function resetFilters() {
   state.workspace = "all";
   state.filters = { target: "all", device: "all", tag: "all", rating: "all", dateFrom: "", dateTo: "", sort: "capture_desc" };
   $("#search").value = "";
-  renderFilters(state.facets); renderSidebar(); updateSectionTitle(); renderGallery();
+  renderFilters(); renderSidebar(); updateSectionTitle(); renderGallery();
+}
+
+function activeFilters() {
+  return [
+    ["query", state.query && `搜索：${state.query}`],
+    ["workspace", state.workspace !== "all" && ({ favorites: "收藏", ...stageLabels })[state.workspace]],
+    ["target", state.filters.target !== "all" && (state.filters.target === "recent" ? "最近 10 个" : state.filters.target)],
+    ["device", state.filters.device !== "all" && `设备：${state.filters.device}`],
+    ["tag", state.filters.tag !== "all" && `标签：${state.filters.tag}`],
+    ["rating", state.filters.rating && state.filters.rating !== "all" && (state.filters.rating === "0" ? "未评分" : `${state.filters.rating} 星及以上`)],
+    ["dateFrom", state.filters.dateFrom && `自 ${state.filters.dateFrom}`],
+    ["dateTo", state.filters.dateTo && `至 ${state.filters.dateTo}`],
+  ].filter(([, label]) => label);
+}
+
+function removeFilter(key) {
+  if (key === "query") { state.query = ""; $("#search").value = ""; }
+  else if (key === "workspace") state.workspace = "all";
+  else if (["dateFrom", "dateTo"].includes(key)) state.filters[key] = "";
+  else if (["target", "device", "tag", "rating"].includes(key)) state.filters[key] = "all";
+  renderFilters(); renderSidebar(); updateSectionTitle(); renderGallery();
+}
+
+function saveViewPreferences() {
+  const { viewMode, imageFit, columns, rows, captionSize } = state;
+  try { localStorage.setItem("astrolibrary.view", JSON.stringify({ viewMode, imageFit, columns, rows, captionSize })); } catch { /* Browsing remains available when storage is restricted. */ }
+}
+
+function restoreViewPreferences() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("astrolibrary.view") || "{}");
+    if (["grid", "list"].includes(saved.viewMode)) state.viewMode = saved.viewMode;
+    // Older catalogues stored thumbnail density before explicit columns were available.
+    saved.columns ??= { large: "1", compact: "compact" }[saved.density] || "auto";
+    for (const select of document.querySelectorAll("#layout-panel select")) {
+      const key = select.dataset.pref;
+      if (Array.from(select.options).some(option => option.value === saved[key])) state[key] = saved[key];
+      select.value = state[key];
+    }
+  } catch { /* Ignore corrupt or unavailable browser storage. */ }
+  ["grid", "list"].forEach((mode) => {
+    $("#" + mode + "-view").classList.toggle("is-active", state.viewMode === mode);
+    $("#" + mode + "-view").setAttribute("aria-pressed", String(state.viewMode === mode));
+  });
+}
+
+function galleryColumns(width) {
+  if (state.viewMode === "list") return 1;
+  const narrow = matchMedia("(max-width: 620px)").matches;
+  if (state.columns === "auto") return narrow ? 1 : 2;
+  if (state.columns === "compact") return narrow ? 2 : Math.max(1, Math.floor((width + 24) / 234));
+  // Leave room for a readable caption when a desktop layout is opened on a small screen.
+  const maxColumns = Math.max(1, Math.floor((width + 16) / 156));
+  return Math.min(Number(state.columns), maxColumns);
+}
+
+function applyGalleryLayout() {
+  const gallery = $("#gallery");
+  const columns = galleryColumns(gallery.clientWidth);
+  gallery.style.setProperty("--grid-columns", columns);
+  gallery.classList.toggle("is-list", state.viewMode === "list");
+  gallery.classList.toggle("is-compact", state.columns === "compact" || columns > 2);
+  gallery.style.setProperty("--image-fit", state.imageFit);
+  if (state.captionSize === "auto") gallery.style.removeProperty("--caption-size");
+  else gallery.style.setProperty("--caption-size", state.captionSize + "px");
+  $("#grid-columns").disabled = state.viewMode === "list";
+  const pageSize = state.rows === "auto" ? 60 : Number(state.rows) * columns;
+  $("#layout-summary").textContent = `当前 ${columns} 列，每页最多 ${pageSize} 项`;
+  return pageSize;
 }
 
 function renderGallery() {
   renderAccess();
   const items = sortedItems(visibleItems());
-  $("#gallery").classList.toggle("is-list", state.viewMode === "list");
+  const pageSize = applyGalleryLayout();
+  // Keep the first photo from the old page in view as the page capacity changes.
+  state.galleryPage = Math.floor(state.galleryPage * state.pageSize / pageSize);
+  state.pageSize = pageSize;
+  const scope = JSON.stringify([state.settings?.source, state.settings?.editedSource, state.mergeTargets, state.galleryMode, state.workspace, state.filters, state.query]);
+  if (scope !== state.pageScope) state.galleryPage = 0;
+  state.pageScope = scope;
+  const pages = Math.ceil(items.length / pageSize);
+  state.galleryPage = Math.min(state.galleryPage, Math.max(0, pages - 1));
+  const start = state.galleryPage * pageSize;
+  $("#gallery-pages").hidden = pages <= 1;
+  if (pages > 1) {
+    $("#gallery-page-position").textContent = `第 ${state.galleryPage + 1} / ${pages} 页 · 共 ${items.length} 项`;
+    $('[data-page-step="-1"]').disabled = state.galleryPage === 0;
+    $('[data-page-step="1"]').disabled = state.galleryPage + 1 === pages;
+  }
   $("#result-count").textContent = `${items.length} ${state.mergeTargets ? "个目标" : "张照片"}`;
   document.querySelectorAll("[data-mode]").forEach((button) => {
     button.classList.toggle("is-active", button.dataset.mode === state.galleryMode);
     button.setAttribute("aria-pressed", String(button.dataset.mode === state.galleryMode));
   });
-  const active = [state.query && `搜索：${state.query}`, state.filters.device !== "all" && state.filters.device, state.filters.tag !== "all" && state.filters.tag, state.filters.rating && state.filters.rating !== "all" && (state.filters.rating === "0" ? "未评分" : `${state.filters.rating} 星及以上`), state.filters.dateFrom && `自 ${state.filters.dateFrom}`, state.filters.dateTo && `至 ${state.filters.dateTo}`].filter(Boolean);
+  const active = activeFilters();
   $("#active-filters").hidden = !active.length;
-  $("#active-filters").innerHTML = `<span>${active.map(escapeHtml).join(" · ")}</span><button type="button" data-reset>清除筛选 ×</button>`;
-  if (!items.length) {
-    const noLibrary = !state.items.length && !state.editedItems.length;
-    const emptyTitle = state.galleryMode === "edited" && !state.editedItems.length ? "还没有精选成片" : noLibrary ? "从第一张星空开始" : state.workspace === "favorites" ? "还没有匹配的收藏" : "没有匹配的照片";
-    const emptyMessage = state.galleryMode === "edited" ? "在本地目录与设置中选择精选成片目录，放入处理并挑选好的 JPG、PNG 或 TIFF。" : noLibrary ? "选择你存放照片的任意文件夹，整理每一次观测。" : "试试其他日期或设备，或清除筛选重新浏览。";
-    $("#gallery").innerHTML = `<div class="empty-state"><div><span class="empty-orbit">◎</span><h3>${emptyTitle}</h3><p>${emptyMessage}</p><button class="button secondary" ${noLibrary || state.galleryMode === "edited" ? "data-settings" : "data-reset"}>${noLibrary || state.galleryMode === "edited" ? "本地目录与设置" : "清除筛选"}</button></div></div>`;
+  $("#active-filters").innerHTML = `<div class="filter-chips">${active.map(([key, label]) => `<button class="filter-chip" type="button" data-remove-filter="${key}" aria-label="移除筛选：${escapeHtml(label)}">${escapeHtml(label)} <span aria-hidden="true">×</span></button>`).join("")}</div><button type="button" data-reset>全部清除</button>`;
+  const advanced = active.filter(([key]) => !["query", "workspace", "target"].includes(key)).length;
+  const expanded = $(".filters-bar").classList.contains("is-expanded");
+  $("#toggle-filters").textContent = `${expanded ? "收起筛选" : "筛选"}${advanced ? ` (${advanced})` : ""}`;
+  const invalidDates = state.filters.dateFrom && state.filters.dateTo && state.filters.dateFrom > state.filters.dateTo;
+  ["#date-from", "#date-to"].forEach((id) => $(id).setAttribute("aria-invalid", String(Boolean(invalidDates))));
+  if (invalidDates) {
+    $("#gallery").innerHTML = `<div class="empty-state"><div><h3>日期范围需要调整</h3><p>开始日期晚于结束日期，请调整其中一个日期。</p><button class="button secondary" data-fix-dates>调整日期</button></div></div>`;
     return;
   }
-  $("#gallery").innerHTML = items.map((item) => {
+  if (!items.length) {
+    if (!$("#access-banner").hidden && !active.length) {
+      $("#gallery").replaceChildren();
+      return;
+    }
+    const noLibrary = !state.items.length && !state.editedItems.length;
+    const sessions = Object.values(state.subCollections);
+    if (noLibrary && sessions.length && state.galleryMode !== "edited" && !active.length) {
+      $("#gallery").innerHTML = `<div class="empty-state"><div><h3>图库中有 ${state.stats.subRaw + state.stats.subPhotos} 张 SUB 单帧</h3><p>按目标查看拍摄日期、设备和每一帧。</p>${sessions.map(c => `<button class="button secondary" data-open-session="${escapeHtml(c.target)}">${escapeHtml(c.target)} · ${c.raw + c.photos} 张</button>`).join(" ")}</div></div>`;
+      return;
+    }
+    const emptyTitle = state.galleryMode === "edited" && !state.editedItems.length ? "还没有精选成片" : noLibrary ? "从第一张星空开始" : state.workspace === "favorites" ? "还没有匹配的收藏" : "没有匹配的照片";
+    const emptyMessage = state.galleryMode === "edited" && !state.editedItems.length ? "在本地目录与设置中选择精选成片目录，放入处理并挑选好的 JPG、PNG 或 TIFF。" : noLibrary ? "选择你存放照片的任意文件夹，整理每一次观测。" : "试试其他日期或设备，或清除筛选重新浏览。";
+    $("#gallery").innerHTML = `<div class="empty-state"><div><span class="empty-orbit">◎</span><h3>${emptyTitle}</h3><p>${emptyMessage}</p><button class="button secondary" ${noLibrary || (state.galleryMode === "edited" && !state.editedItems.length) ? "data-settings" : "data-reset"}>${noLibrary || (state.galleryMode === "edited" && !state.editedItems.length) ? "本地目录与设置" : "清除筛选"}</button></div></div>`;
+    return;
+  }
+  $("#gallery").innerHTML = items.slice(start, start + pageSize).map((item) => {
     const w = workflow(item);
+    const label = state.mergeTargets && item.category !== "未分类" ? item.category : item.name;
     return `<article class="media-card" data-id="${escapeHtml(item.id)}">
-      <button class="photo-preview" data-preview-id="${escapeHtml(item.id)}" aria-label="预览 ${escapeHtml(item.category)}"><img src="${escapeHtml(previewUrl(item))}" loading="lazy" decoding="async" alt="${escapeHtml(item.name)}" /></button>
+      <button class="photo-preview" data-preview-id="${escapeHtml(item.id)}" aria-label="预览 ${escapeHtml(label)}"><img src="${escapeHtml(thumbnailUrl(item))}" loading="lazy" decoding="async" alt="${escapeHtml(item.name)}" /></button>
       <button class="favorite-button ${w.favorite ? "is-favorite" : ""}" data-favorite-id="${escapeHtml(item.id)}" aria-label="${w.favorite ? "取消收藏" : "收藏"} ${escapeHtml(item.category)}" aria-pressed="${w.favorite}">${w.favorite ? "★" : "☆"}</button>
-      <div class="card-body"><div class="card-heading"><button class="card-title" data-info-id="${escapeHtml(item.id)}" title="查看照片详情">${escapeHtml(item.category)}</button><span class="stage-label stage-${escapeHtml(w.stage)}">${stageLabels[w.stage] || "待处理"}</span></div><div class="card-meta"><span>${escapeHtml(item.captureDate || item.modified.slice(0, 10))}</span><span>·</span><span>${escapeHtml(item.device || "未知设备")}</span><span class="card-rating" aria-label="评分：${ratingLabel(photoRating(item))}">${photoRating(item) ? `★ ${photoRating(item)}` : "未评分"}</span><span class="card-kind">${item.isEdited ? "修图" : escapeHtml(item.extension.toUpperCase())}</span></div></div>
+      <div class="card-body"><div class="card-heading"><button class="card-title" data-info-id="${escapeHtml(item.id)}" title="${escapeHtml(item.name)} · 查看照片详情">${escapeHtml(label)}</button><span class="card-kind">${item.isEdited ? "精选成片" : item.kind === "raw" ? "FITS" : escapeHtml(item.extension.toUpperCase())}</span></div>
+      <div class="card-meta"><span title="${captureSourceLabel(item)}">${escapeHtml(item.captureDate || item.modified?.slice(0, 10) || "未知日期")}${item.captureTimeSource === "modified" ? " *" : ""}</span><span>${escapeHtml(item.device || "未知设备")}</span>${photoRating(item) ? `<span class="card-rating">★ ${photoRating(item)}</span>` : ""}${w.stage !== "todo" ? `<span>${escapeHtml(stageLabels[w.stage] || "")}</span>` : ""}</div></div>
     </article>`;
   }).join("");
 }
@@ -336,7 +399,6 @@ async function saveWorkflow(item, changes) {
 function renderSettings(settings, sourceStatus) {
   if (!settings) return;
   $("#server-port").value = settings.port || 8765;
-  $("#footer-port").textContent = `127.0.0.1:${settings.port || 8765}`;
   $("#export-scope").value = settings.exportScope || "all";
   const authConfigPath = settings.authConfigPath || "~/Library/Application Support/AstroLibrary/settings.json";
   $("#auth-settings-status").textContent = settings.authEnabled
@@ -455,10 +517,16 @@ async function syncR2Now() {
 }
 
 function openSettings() {
+  if (desktopHost) {
+    if (window.webkit?.messageHandlers?.openSettings) window.webkit.messageHandlers.openSettings.postMessage(null);
+    else showToast("请使用菜单中的设置，或按 ⌘, 打开设置");
+    return;
+  }
   if (!$("#settings-panel").classList.contains("is-open")) state.settingsReturnFocus = document.activeElement;
   $("#settings-panel").inert = false;
   renderSettings(state.settings, null);
   $("#settings-panel").classList.add("is-open");
+  syncModalState();
   $("#settings-backdrop").classList.add("is-open");
   $("#settings-panel").setAttribute("aria-hidden", "false");
   $("#settings-backdrop").setAttribute("aria-hidden", "false");
@@ -470,6 +538,7 @@ function closeSettings() {
   const wasOpen = $("#settings-panel").classList.contains("is-open");
   $("#settings-panel").inert = true;
   $("#settings-panel").classList.remove("is-open");
+  syncModalState();
   $("#settings-backdrop").classList.remove("is-open");
   $("#settings-panel").setAttribute("aria-hidden", "true");
   $("#settings-backdrop").setAttribute("aria-hidden", "true");
@@ -496,6 +565,7 @@ async function postJson(endpoint, payload = {}) {
 function showAuthGate(auth = state.auth) {
   state.auth = { ...state.auth, ...auth, enabled: true, authenticated: false };
   $("#auth-gate").hidden = false;
+  syncModalState();
   $("#auth-gate").setAttribute("aria-hidden", "false");
   $("#auth-login-username").value = auth.username || "";
   $("#auth-login-password").value = "";
@@ -505,6 +575,7 @@ function showAuthGate(auth = state.auth) {
 
 function hideAuthGate() {
   $("#auth-gate").hidden = true;
+  syncModalState();
   $("#auth-gate").setAttribute("aria-hidden", "true");
 }
 
@@ -579,14 +650,20 @@ async function selectEditedSource() {
 }
 
 async function saveSettings() {
+  const port = $("#server-port");
+  if (!port.reportValidity()) return;
+  const save = $("#save-settings");
+  save.disabled = true;
   try {
-    const data = await postJson("/api/settings", { libraryPath: $("#source-path").value.trim(), seestarSource: $("#seestar-source").value.trim(), destination: $("#destination-path").value.trim(), editedSource: $("#edited-path").value.trim(), exportScope: $("#export-scope").value, galleryMode: $("#gallery-mode").value, mergeTargets: $("#merge-targets").checked, port: $("#server-port").value, r2: collectR2Config() });
+    const data = await postJson("/api/settings", { libraryPath: $("#source-path").value.trim(), seestarSource: $("#seestar-source").value.trim(), destination: $("#destination-path").value.trim(), editedSource: $("#edited-path").value.trim(), exportScope: $("#export-scope").value, galleryMode: state.galleryMode, mergeTargets: $("#merge-targets").checked, port: port.valueAsNumber, r2: collectR2Config() });
     state.settings = data;
     closeSettings();
     showToast("设置已保存；导出范围立即生效，端口将在下次启动时生效");
     await loadLibrary();
   } catch (error) {
     showToast(`设置保存失败：${error.message}`);
+  } finally {
+    save.disabled = false;
   }
 }
 
@@ -611,67 +688,79 @@ async function openFolder(relative) {
 }
 
 async function loadSubCollection(target) {
+  const libraryRequest = state.libraryRequest;
   const response = await fetch(`/api/sub-collection?target=${encodeURIComponent(target)}`);
   const data = await response.json();
   if (response.status === 401) showAuthGate(state.auth);
   if (!response.ok || data.ok === false) throw new Error(data.error || "无法加载 SUB 集合");
   const collection = { ...data.collection, loaded: true };
+  if (libraryRequest !== state.libraryRequest) throw new Error("图库已刷新，请重新打开集合");
   state.subCollections[target] = collection;
   collection.groups.forEach((group) => group.items.forEach((item) => state.lookup.set(item.id, item)));
   return collection;
 }
 
-async function openDetails(item) {
-  if (!item) return;
-  if (!$("#details-panel").classList.contains("is-open")) state.detailsReturnFocus = document.activeElement;
+function showDetailsPanel(title) {
+  const panel = $("#details-panel");
+  if (!panel.classList.contains("is-open")) state.detailsReturnFocus = document.activeElement;
+  $("#details-title").textContent = title;
+  panel.inert = false;
+  panel.classList.add("is-open");
+  panel.setAttribute("aria-hidden", "false");
+  $("#details-backdrop").classList.add("is-open");
+  $("#details-backdrop").setAttribute("aria-hidden", "false");
+  syncModalState();
+  $("#close-details").focus();
+}
+
+async function showTargetDetails(target, item = null) {
   const request = ++state.detailsRequest;
-  $("#details-panel").inert = false;
-  const master = item;
   state.detailsItem = item;
-  let collection = state.subCollections[master.category];
+  showDetailsPanel(target);
+  let collection = Object.hasOwn(state.subCollections, target) ? state.subCollections[target] : null;
   if (collection && !collection.loaded) {
-    $("#details-title").textContent = master.category;
-    $("#details-content").innerHTML = `<div class="loading-state"><span class="loader"></span><p>正在加载 SUB 集合…</p></div>`;
-    $("#details-panel").classList.add("is-open");
-    $("#details-backdrop").classList.add("is-open");
-    $("#details-panel").setAttribute("aria-hidden", "false");
-    $("#details-backdrop").setAttribute("aria-hidden", "false");
-    $("#close-details").focus();
+    $("#details-content").innerHTML = '<div class="loading-state"><span class="loader"></span><p>正在加载 SUB 集合…</p></div>';
     try {
-      collection = await loadSubCollection(master.category);
+      collection = await loadSubCollection(target);
       if (request !== state.detailsRequest) return;
     } catch (error) {
       if (request !== state.detailsRequest) return;
-      $("#details-content").innerHTML = `<div class="details-empty">${escapeHtml(error.message)}</div>`;
+      $("#details-content").innerHTML = `<div class="details-empty">${escapeHtml(error.message)} <button class="button secondary" data-retry-sub>重试</button></div>`;
+      $("[data-retry-sub]").onclick = () => showTargetDetails(target, item);
       return;
     }
   }
+  if (item) renderPhotoDetails(item, collection);
+  else {
+    $("#details-content").innerHTML = '<div class="details-section-title"><span>SUB 拍摄集合</span></div><div id="session-frames"></div>';
+  }
+  mountSubFrames($("#session-frames"), collection, {thumbnailUrl, openLightbox, openFolder});
+}
+
+function openDetails(item) {
+  if (item) return showTargetDetails(item.category, item);
+}
+
+function renderPhotoDetails(master, collection) {
   const groups = collection?.groups || [];
-  const edited = state.editedByTarget[master.category] || [];
+  const edited = Array.isArray(state.editedByTarget[master.category]) ? state.editedByTarget[master.category] : [];
   const tags = master.tags || [];
-  const masters = state.items.filter((candidate) => ["photo", "raw"].includes(candidate.kind) && candidate.category === master.category).sort((a, b) => imagePriority(a) - imagePriority(b) || b.capturedAt.localeCompare(a.capturedAt));
-  const masterResults = masters.length > 1 ? `<div class="details-section-title"><span>单张成片</span><b>${masters.length} 张</b></div><div class="master-results">${masters.map((version) => `<button class="master-result" data-master-id="${escapeHtml(version.id)}"><img src="${escapeHtml(previewUrl(version))}" alt="${escapeHtml(version.name)}" /><span>${escapeHtml(version.captureDate || version.name)}</span></button>`).join("")}</div>` : "";
+  const masters = state.items.filter((candidate) => ["photo", "raw"].includes(candidate.kind) && candidate.category === master.category).sort((a, b) => imagePriority(a) - imagePriority(b) || compareCapture(a, b));
+  const masterResults = masters.length > 1 ? `<div class="details-section-title"><span>单张成片</span><b>${masters.length} 张</b></div><div class="master-results">${masters.map((version) => `<button class="master-result" data-master-id="${escapeHtml(version.id)}"><img loading="lazy" src="${escapeHtml(thumbnailUrl(version))}" alt="${escapeHtml(version.name)}" /><span>${escapeHtml(version.captureDate || version.name)}</span></button>`).join("")}</div>` : "";
   const remoteMapping = master.remoteUri ? `<section class="remote-mapping"><div class="details-section-title"><span>Cloudflare R2</span><b>已同步</b></div><code>${escapeHtml(master.remoteUri)}</code>${master.publicUri ? `<a href="${escapeHtml(master.publicUri)}" target="_blank" rel="noreferrer">打开公开预览</a>` : `<small>尚未配置公开访问地址</small>`}</section>` : "";
   $("#details-title").textContent = master.category;
-  $("#details-content").innerHTML = `<div class="details-master"><img src="${escapeHtml(previewUrl(master))}" alt="${escapeHtml(master.name)}" /><div><strong>${escapeHtml(master.name)}</strong><p>${escapeHtml(master.captureDate || "未知日期")} · ${escapeHtml(master.device || "未知设备")}</p><span>${formatBytes(master.size)} · ${escapeHtml(master.extension.toUpperCase())}</span></div></div>
-    <section class="target-delete"><button id="delete-target" class="button danger" type="button">删除整个目标…</button><small>删除该目标在图库中的全部拍摄图和 SUB</small></section>
+  $("#details-content").innerHTML = `<div class="details-master"><img src="${escapeHtml(thumbnailUrl(master))}" alt="${escapeHtml(master.name)}" /><div><strong>${escapeHtml(master.name)}</strong><p>${escapeHtml(master.captureDate || "未知日期")} · ${escapeHtml(master.device || "未知设备")}</p><small class="capture-source">${captureSourceLabel(master)}${master.captureTimeSource === "modified" ? "，不代表实际拍摄时间" : ""}</small><span>${formatBytes(master.size)} · ${escapeHtml(master.extension.toUpperCase())}</span></div></div>
     <section class="photo-rating-editor"><div class="details-section-title"><span>照片评分</span><b>仅当前照片</b></div><div id="detail-rating" data-item-id="${escapeHtml(master.id)}" data-scope="${escapeHtml(master.ratingScope || "")}">${ratingEditor(master)}</div></section>
     <section class="workflow-editor"><div class="details-section-title"><span>目标工作流</span><b>同一目标共享</b></div><div class="workflow-controls"><label for="workflow-stage">处理阶段</label><select id="workflow-stage">${Object.entries(stageLabels).map(([key,label]) => `<option value="${key}" ${workflow(master).stage === key ? "selected" : ""}>${label}</option>`).join("")}</select><button id="detail-favorite" class="button secondary">${workflow(master).favorite ? "★ 已收藏" : "☆ 收藏"}</button></div><label class="notes-label" for="workflow-notes">后期备注</label><textarea id="workflow-notes" rows="3" maxlength="4000" placeholder="记录拉伸、去梯度参数，或下一步处理计划…">${escapeHtml(workflow(master).notes)}</textarea><button id="save-workflow" class="button primary">保存工作流</button><div class="capture-facts"><span>曝光 <b>${escapeHtml(master.exposure || "—")}${master.exposure ? " s" : ""}</b></span><span>滤镜 <b>${escapeHtml(master.filter || "—")}</b></span></div></section>
-    ${master.kind === "raw" ? `<p class="settings-help">FIT 自适应预览（最长边 960 px）。打开大图可切换原样显示、调节黑场和亮度；仅影响预览。</p><a class="button secondary" href="${escapeHtml(master.originalUrl)}" download>下载原始 FIT</a>` : ""}
+    <a class="button secondary" href="${escapeHtml(master.originalUrl || master.url)}" download>下载原始 ${escapeHtml(master.extension.toUpperCase())}</a>
     ${masterResults}${remoteMapping}
     <section class="tag-editor"><div class="details-section-title"><span>标签 / 分组</span><b>自定义</b></div><div id="detail-tags" class="detail-tags">${tags.length ? tags.map((tag) => `<button class="tag-chip detail-tag" data-remove-tag="${escapeHtml(tag)}">${escapeHtml(tag)} ×</button>`).join("") : `<small>还没有标签</small>`}</div><div class="tag-input-row"><input id="new-tag" type="text" placeholder="添加标签，例如 最爱、待发布" /><button id="add-tag" class="button secondary">添加</button></div></section>
-    <div class="details-section-title"><span>精选成片</span><b>${edited.length} 个版本</b></div>${edited.length ? `<div class="edited-results">${edited.map((version) => `<button class="edited-result" data-edited-id="${escapeHtml(version.id)}"><img src="${escapeHtml(previewUrl(version))}" alt="${escapeHtml(version.name)}" /><span>${escapeHtml(version.name)}</span></button>`).join("")}</div>` : `<div class="details-empty">尚未导入这个目标的精选成片。</div>`}
-    <div class="details-section-title"><span>SUB 拍摄集合</span><b>${collection ? `${collection.photos} JPG · ${collection.raw} FIT` : "0 个文件"}</b></div>
-    ${groups.length ? groups.map((group) => {
-      const photoItems = [...group.items].sort((a, b) => imagePriority(a) - imagePriority(b) || b.capturedAt.localeCompare(a.capturedAt));
-      const previewItems = photoItems.slice(0, 9);
-      const remaining = Math.max(photoItems.length - previewItems.length, 0);
-      return `<section class="sub-group"><div class="sub-group-head"><div><strong>${escapeHtml(group.date)}</strong><span>${escapeHtml(group.device)}</span></div><b>${group.photos} JPG · ${group.raw} FIT</b></div><div class="sub-group-meta"><span>${group.filters.length ? `滤镜 ${escapeHtml(group.filters.join(" / "))}` : "无滤镜信息"}</span><button class="sub-open-folder" data-open-folder="${escapeHtml(group.folder || "")}" type="button">在访达中打开</button></div><div class="sub-thumbs">${previewItems.map((subItem) => `<button class="sub-thumb" data-sub-id="${escapeHtml(subItem.id)}" title="预览 ${escapeHtml(subItem.name)}"><img src="${escapeHtml(previewUrl(subItem))}" loading="lazy" alt="${escapeHtml(subItem.name)}" /></button>`).join("")}</div>${remaining ? `<small class="sub-more">还有 ${remaining} 张图像，完整文件仍保留在本地目录</small>` : ""}</section>`;
-    }).join("") : `<div class="details-empty">这个目标没有关联的 SUB 集合。</div>`}`;
-  document.querySelectorAll(".sub-thumb").forEach((button) => button.addEventListener("click", () => openLightbox(state.lookup.get(button.dataset.subId))));
-  document.querySelectorAll("[data-open-folder]").forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); openFolder(button.dataset.openFolder); }));
-  document.querySelectorAll(".edited-result").forEach((button) => button.addEventListener("click", () => openLightbox(state.lookup.get(button.dataset.editedId))));
-  document.querySelectorAll(".master-result").forEach((button) => button.addEventListener("click", () => openLightbox(state.lookup.get(button.dataset.masterId))));
+    <div class="details-section-title"><span>精选成片</span><b>${edited.length} 个版本</b></div>${edited.length ? `<div class="edited-results">${edited.map((version) => `<button class="edited-result" data-edited-id="${escapeHtml(version.id)}"><img loading="lazy" src="${escapeHtml(thumbnailUrl(version))}" alt="${escapeHtml(version.name)}" /><span>${escapeHtml(version.name)}</span></button>`).join("")}</div>` : `<div class="details-empty">尚未导入这个目标的精选成片。</div>`}
+    <div class="details-section-title"><span>SUB 拍摄集合</span><b>${collection ? `${collection.raw} FITS · ${collection.photos} 照片` : "0 个文件"}</b></div>
+    <div id="session-frames">${groups.length ? "" : '<div class="details-empty">这个目标没有关联的 SUB 集合。</div>'}</div>
+    <section class="target-delete"><button id="delete-target" class="button danger" type="button">删除整个目标…</button><small>该目标在图库中的全部拍摄图和 SUB 将移入废纸篓</small></section>`;
+  document.querySelectorAll(".edited-result").forEach((button) => button.addEventListener("click", () => openLightbox(state.lookup.get(button.dataset.editedId), edited)));
+  document.querySelectorAll(".master-result").forEach((button) => button.addEventListener("click", () => openLightbox(state.lookup.get(button.dataset.masterId), masters)));
   document.querySelectorAll("[data-remove-tag]").forEach((button) => button.addEventListener("click", () => updateTags(master, tags.filter((tag) => tag !== button.dataset.removeTag))));
   $("#delete-target").addEventListener("click", () => previewTargetCleanup(master.category));
   $("#detail-rating").addEventListener("click", (event) => { const button = event.target.closest("[data-rating-value]"); if (button) saveRating(master, Number(button.dataset.ratingValue)); });
@@ -688,11 +777,6 @@ async function openDetails(item) {
     const value = $("#new-tag").value.trim();
     if (value) updateTags(master, [...tags, value]);
   });
-  $("#details-panel").classList.add("is-open");
-  $("#details-backdrop").classList.add("is-open");
-  $("#details-panel").setAttribute("aria-hidden", "false");
-  $("#details-backdrop").setAttribute("aria-hidden", "false");
-  $("#close-details").focus();
 }
 
 function closeDetails() {
@@ -700,32 +784,39 @@ function closeDetails() {
   state.detailsRequest++;
   $("#details-panel").inert = true;
   $("#details-panel").classList.remove("is-open");
+  syncModalState();
   $("#details-backdrop").classList.remove("is-open");
   $("#details-panel").setAttribute("aria-hidden", "true");
   $("#details-backdrop").setAttribute("aria-hidden", "true");
   if (wasOpen) (state.detailsReturnFocus?.isConnected ? state.detailsReturnFocus : $("#search")).focus();
 }
 
-function openLightbox(item) {
+function openLightbox(item, sequence = null) {
   if (!item) return;
   if (!$("#lightbox").classList.contains("is-open")) {
     state.lightboxReturnFocus = document.activeElement;
-    const visible = sortedItems(visibleItems());
+    const visible = sequence || sortedItems(visibleItems());
     state.lightboxItems = visible.some((entry) => entry.id === item.id) ? visible : [...state.lookup.values()].filter((entry) => ["photo", "raw"].includes(entry.kind) && entry.category === item.category && Boolean(entry.isSub) === Boolean(item.isSub));
   }
   state.lightboxItem = item;
   $("#lightbox").classList.remove("is-zoomed");
-  $("#lightbox-zoom").textContent = "放大";
+  $("#lightbox-zoom").textContent = "预览 1:1";
   $("#lightbox-zoom").setAttribute("aria-pressed", "false");
   updateLightboxControls();
   $("#lightbox-image").hidden = false;
   $("#lightbox-image").parentElement.querySelector(".preview-error")?.remove();
+  $("#preview-status").hidden = false;
+  $("#preview-status").textContent = item.kind === "raw" ? "正在生成 FITS 预览…" : "正在加载图像…";
+  $("#lightbox-image").parentElement.removeAttribute("data-preview-failed");
   $("#lightbox-image").src = previewUrl(item);
   syncFitsControls(item);
   $("#lightbox-image").alt = item.name;
+  $("#lightbox-target").textContent = item.category;
+  $("#preview-dimensions").textContent = "";
   $("#lightbox-title").textContent = item.name;
-  $("#lightbox-meta").textContent = `${item.category} · ${item.captureDate || item.modified.replace("T", " ")} · ${item.device || "未知设备"}`;
+  $("#lightbox-meta").textContent = `${(item.capturedAt || item.modified || item.captureDate || "未知日期").replace("T", " ")} · ${captureSourceLabel(item)} · ${item.device || "未知设备"}`;
   $("#lightbox").classList.add("is-open");
+  syncModalState();
   $("#lightbox").setAttribute("aria-hidden", "false");
   $("#close-lightbox").focus();
 }
@@ -736,7 +827,9 @@ function updateLightboxControls() {
   $("#lightbox-prev").disabled = index <= 0;
   $("#lightbox-next").disabled = index >= state.lightboxItems.length - 1;
   $("#lightbox-rating").innerHTML = ratingEditor(state.lightboxItem);
-  $("#lightbox-favorite").textContent = workflow(state.lightboxItem).favorite ? "★ 已收藏" : "☆ 收藏";
+  const favorite = workflow(state.lightboxItem).favorite;
+  $("#lightbox-favorite").textContent = favorite ? "★ 已收藏" : "☆ 收藏";
+  $("#lightbox-favorite").setAttribute("aria-pressed", String(favorite));
 }
 function stepLightbox(direction) {
   const index = state.lightboxItems.findIndex((item) => item.id === state.lightboxItem.id);
@@ -751,8 +844,18 @@ function showToast(message) {
   showToast.timer = window.setTimeout(() => toast.classList.remove("is-visible"), 3200);
 }
 
+function syncModalState() {
+  const gate = $("#auth-gate");
+  const panels = [$("#lightbox"), $("#settings-panel"), $("#details-panel")];
+  const top = gate.hidden ? panels.find(panel => panel.classList.contains("is-open")) : gate;
+  panels.forEach(panel => { panel.inert = panel !== top; });
+  $(".app-shell").inert = Boolean(top);
+  document.body.classList.toggle("modal-open", Boolean(top));
+}
+
 function setViewMode(mode) {
   state.viewMode = mode === "list" ? "list" : "grid";
+  saveViewPreferences();
   $("#grid-view").classList.toggle("is-active", state.viewMode === "grid");
   $("#list-view").classList.toggle("is-active", state.viewMode === "list");
   $("#grid-view").setAttribute("aria-pressed", String(state.viewMode === "grid"));
@@ -773,12 +876,13 @@ function setFiltersExpanded(open) {
   const expanded = Boolean(open);
   $(".filters-bar").classList.toggle("is-expanded", expanded);
   $("#toggle-filters").setAttribute("aria-expanded", String(expanded));
-  $("#toggle-filters").textContent = expanded ? "收起筛选" : "筛选";
+  renderGallery();
 }
 
 function closeLightbox() {
   const wasOpen = $("#lightbox").classList.contains("is-open");
   $("#lightbox").classList.remove("is-open");
+  syncModalState();
   $("#lightbox").setAttribute("aria-hidden", "true");
   if (wasOpen) (state.lightboxReturnFocus?.isConnected ? state.lightboxReturnFocus : $("#search")).focus();
 }
@@ -963,14 +1067,19 @@ async function exportFiles(mode) {
 }
 
 async function loadLibrary(forceRefresh = false) {
+  const request = ++state.libraryRequest;
+  $("#library-error").hidden = true;
+  $("#gallery").setAttribute("aria-busy", "true");
   $("#refresh").disabled = true;
   $("#refresh").classList.add("is-loading");
   $("#library-status").innerHTML = '<span class="loader mini-loader"></span><span>扫描中…</span>';
   try {
-    if (!(await loadAuthStatus())) return;
+    if (!(await loadAuthStatus()) || request !== state.libraryRequest) return;
     const response = await fetch("/api/library" + (forceRefresh ? "?refresh=1" : ""));
     const library = await response.json();
+    if (request !== state.libraryRequest) return;
     if (!response.ok) throw new Error(library.error || "无法读取媒体库");
+    state.hasLibrary = true;
     state.workflows = library.targetWorkflow || {};
     state.items = library.items || [];
     state.subCollections = library.subCollections || {};
@@ -990,17 +1099,23 @@ async function loadLibrary(forceRefresh = false) {
     renderAccess(library);
     renderScan(state.scan);
     renderSidebar();
-    renderFilters(state.facets);
+    renderFilters();
     renderSettings(state.settings, library.sourceStatus);
     renderHero(state.stats);
     updateSectionTitle();
     renderGallery();
   } catch (error) {
+    if (request !== state.libraryRequest) return;
     $("#library-status").innerHTML = '<span class="status-dot status-dot-error"></span><span>扫描失败</span>';
-   $("#gallery").innerHTML = `<div class="empty-state"><div><strong>无法读取本地作品库</strong><p>${escapeHtml(error.message)}</p></div></div>`;
+    $("#library-error").hidden = false;
+    $("#library-error-message").textContent = `无法更新图库：${error.message}${state.hasLibrary ? "。仍显示上次成功读取的结果。" : ""}`;
+    if (!state.hasLibrary) $("#gallery").innerHTML = `<div class="empty-state"><div><span class="empty-orbit" aria-hidden="true">◎</span><h3>暂时无法读取图库</h3><p>检查图库目录和本地服务后重试。</p><button class="button primary" data-retry-library>重新读取</button><button class="button secondary" data-settings>目录与设置</button></div></div>`;
   } finally {
-    $("#refresh").disabled = false;
-    $("#refresh").classList.remove("is-loading");
+    if (request === state.libraryRequest) {
+      $("#refresh").disabled = false;
+      $("#refresh").classList.remove("is-loading");
+      $("#gallery").setAttribute("aria-busy", "false");
+    }
   }
 }
 
@@ -1011,29 +1126,83 @@ $("#target-cleanup-dialog").addEventListener("cancel", (event) => { if (targetCl
 $("#mobile-menu").addEventListener("click", () => setMobileNav(!$("#sidebar").classList.contains("is-open")));
 $("#mobile-nav-backdrop").addEventListener("click", () => setMobileNav(false));
 $("#toggle-filters").addEventListener("click", () => setFiltersExpanded(!$(".filters-bar").classList.contains("is-expanded")));
+$("#sub-target").addEventListener("change", event => {
+  const target = event.target.value;
+  if (!target) return;
+  event.target.value = "";
+  setMobileNav(false);
+  showTargetDetails(target);
+});
+const libraryTools = $(".library-tools");
+document.addEventListener("click", event => {
+  if (libraryTools.open && (!libraryTools.contains(event.target) || event.target.closest(".library-tools-menu button"))) {
+    libraryTools.open = false;
+  }
+});
 $("#refresh").addEventListener("click", () => loadLibrary(true));
 $("#settings").addEventListener("click", openSettings);
 $("#cleanup-jpg").addEventListener("click", previewJpegCleanup);
 $("#confirm-cleanup").addEventListener("click", confirmJpegCleanup);
 $("#cancel-cleanup").addEventListener("click", () => { cleanupPlan = null; $("#cleanup-dialog").close(); });
 $("#cleanup-dialog").addEventListener("cancel", (event) => { if (cleanupRunning) event.preventDefault(); else cleanupPlan = null; });
-// Capturing handles lazy-loaded failures in cards, details, SUB and the lightbox.
+// Keep the frame stable for every supported format, with an explicit retry path.
 document.addEventListener("error", (event) => {
   const image = event.target;
-  if (image.tagName !== "IMG" || !image.getAttribute("src")?.startsWith("/api/fits-preview/")) return;
+  if (image.tagName !== "IMG") return;
+  if (image.id === "lightbox-image") $("#preview-status").hidden = true;
   image.hidden = true;
-  if (!image.parentElement.querySelector(".preview-error")) {
-    const message = document.createElement("span");
+  const container = image.parentElement;
+  container.setAttribute("data-preview-failed", "true");
+  if (!container.querySelector(".preview-error")) {
+    const message = document.createElement(container.tagName === "BUTTON" ? "span" : "button");
+    if (message.tagName === "BUTTON") message.type = "button";
     message.className = "preview-error";
-    message.textContent = "FIT 预览失败：文件损坏或格式暂不支持";
-    image.parentElement.append(message);
+    message.innerHTML = '<span>无法显示预览</span><small>图像暂不可用或格式不支持 · 点击重试</small>';
+    container.append(message);
   }
 }, true);
+document.addEventListener("load", (event) => {
+  const image = event.target;
+  if (image.tagName !== "IMG") return;
+  image.hidden = false;
+  image.parentElement.removeAttribute("data-preview-failed");
+  image.parentElement.querySelector(".preview-error")?.remove();
+  if (image.id === "lightbox-image") {
+    $("#preview-status").hidden = true;
+    $("#preview-dimensions").textContent = `预览 ${image.naturalWidth} × ${image.naturalHeight} px`;
+  }
+}, true);
+document.addEventListener("click", (event) => {
+  const failed = event.target.closest("[data-preview-failed]");
+  if (!failed) return;
+  const image = failed.querySelector("img");
+  if (!image) return;
+  event.preventDefault(); event.stopPropagation();
+  failed.querySelector(".preview-error")?.remove();
+  failed.removeAttribute("data-preview-failed");
+  image.hidden = false;
+  const url = new URL(image.src, location.href);
+  url.searchParams.set("retry", String(Date.now()));
+  image.src = url.href;
+}, true);
+$("#toggle-layout").addEventListener("click", event => {
+  const panel = $("#layout-panel");
+  panel.hidden = !panel.hidden;
+  event.currentTarget.setAttribute("aria-expanded", String(!panel.hidden));
+});
+$("#layout-panel").addEventListener("change", event => {
+  const select = event.target.closest("select[data-pref]");
+  if (!select) return;
+  state[select.dataset.pref] = select.value;
+  saveViewPreferences();
+  renderGallery();
+});
+$("#library-error").addEventListener("click", (event) => { if (event.target.closest("[data-retry-library]")) loadLibrary(true); });
 $("#export-jpg").addEventListener("click", () => exportFiles("jpg"));
 $("#export-all").addEventListener("click", () => exportFiles("all"));
-$("#gallery-mode").addEventListener("change", async (event) => {
-  state.galleryMode = event.target.value;
-  renderFilters(state.facets);
+async function setGalleryMode(mode) {
+  state.galleryMode = mode;
+  renderFilters();
   renderSidebar();
   renderHero(state.stats);
   renderGallery();
@@ -1042,7 +1211,7 @@ $("#gallery-mode").addEventListener("change", async (event) => {
   } catch (error) {
     showToast(`展示模式保存失败：${error.message}`);
   }
-});
+}
 $("#merge-targets").addEventListener("change", async (event) => {
   const next = event.target.checked;
   try {
@@ -1050,7 +1219,7 @@ $("#merge-targets").addEventListener("change", async (event) => {
     state.settings = data;
     state.mergeTargets = data.mergeTargets !== false;
     await loadLibrary();
-    showToast(state.mergeTargets ? "已合并重复目标" : "已按原始目标文件夹展示");
+    showToast(state.mergeTargets ? "每个目标展示一张，其他版本可在详情中查看" : "已展开显示各张照片");
   } catch (error) {
     event.target.checked = state.mergeTargets;
     showToast("目标合并设置失败：" + error.message);
@@ -1090,11 +1259,26 @@ $("#sidebar").addEventListener("click", (event) => {
 });
 $("#sidebar-settings").addEventListener("click", () => { setMobileNav(false); openSettings(); });
 document.querySelectorAll("[data-mode]").forEach((button) => button.addEventListener("click", () => {
-  $("#gallery-mode").value = button.dataset.mode;
-  $("#gallery-mode").dispatchEvent(new Event("change"));
+  setGalleryMode(button.dataset.mode);
 }));
-$("#active-filters").addEventListener("click", (event) => { if (event.target.closest("[data-reset]")) resetFilters(); });
+$("#active-filters").addEventListener("click", (event) => {
+  const chip = event.target.closest("[data-remove-filter]");
+  if (chip) removeFilter(chip.dataset.removeFilter);
+  else if (event.target.closest("[data-reset]")) resetFilters();
+});
+$("#gallery-pages").addEventListener("click", event => {
+  const button = event.target.closest("[data-page-step]");
+  if (!button || button.disabled) return;
+  state.galleryPage += Number(button.dataset.pageStep);
+  renderGallery();
+  $("#gallery .photo-preview")?.focus();
+  $("#gallery").scrollIntoView({block: "start"});
+});
 $("#gallery").addEventListener("click", async (event) => {
+  const session = event.target.closest("[data-open-session]");
+  if (session) return showTargetDetails(session.dataset.openSession);
+  if (event.target.closest("[data-retry-library]")) return loadLibrary(true);
+  if (event.target.closest("[data-fix-dates]")) { setFiltersExpanded(true); $("#date-from").focus(); return; }
   if (event.target.closest("[data-reset]")) return resetFilters();
   if (event.target.closest("[data-settings]")) return openSettings();
   const favorite = event.target.closest("[data-favorite-id]");
@@ -1124,7 +1308,7 @@ $("#lightbox-favorite").addEventListener("click", async (event) => {
 $("#lightbox-details").addEventListener("click", () => { closeLightbox(); openDetails(state.lightboxItem); });
 $("#lightbox-zoom").addEventListener("click", () => {
   const zoomed = $("#lightbox").classList.toggle("is-zoomed");
-  $("#lightbox-zoom").textContent = zoomed ? "适应屏幕" : "放大";
+  $("#lightbox-zoom").textContent = zoomed ? "适应屏幕" : "预览 1:1";
   $("#lightbox-zoom").setAttribute("aria-pressed", String(zoomed));
 });
 $("#close-lightbox").addEventListener("click", closeLightbox);
@@ -1134,7 +1318,7 @@ $("#details-backdrop").addEventListener("click", closeDetails);
 $("#close-settings").addEventListener("click", closeSettings);
 $("#settings-backdrop").addEventListener("click", closeSettings);
 document.addEventListener("keydown", (event) => {
-  if (document.querySelector("dialog[open]")) return;
+  if (document.querySelector("dialog[open]") || !$("#auth-gate").hidden) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
   if (!typing && $("#lightbox").classList.contains("is-open")) {
     if (event.key === "ArrowLeft") { event.preventDefault(); stepLightbox(-1); }
@@ -1161,7 +1345,14 @@ document.addEventListener("keydown", (event) => {
     if ($("#lightbox").classList.contains("is-open")) closeLightbox();
     else if ($("#settings-panel").classList.contains("is-open")) closeSettings();
     else if ($("#details-panel").classList.contains("is-open")) closeDetails();
+    else if (libraryTools.open) { libraryTools.open = false; libraryTools.querySelector("summary").focus(); }
     else setMobileNav(false);
   }
 });
+restoreViewPreferences();
+new ResizeObserver(() => {
+  const gallery = $("#gallery");
+  if (!state.hasLibrary || galleryColumns(gallery.clientWidth) === Number(gallery.style.getPropertyValue("--grid-columns"))) return;
+  if (applyGalleryLayout() !== state.pageSize) renderGallery();
+}).observe($("#gallery"));
 loadLibrary();

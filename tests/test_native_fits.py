@@ -48,6 +48,13 @@ class NativeDisplayTests(unittest.TestCase):
                 self.assertEqual(pixels[0], 255)
                 self.assertEqual(pixels[2], 0)
 
+    def test_uint64_bias_preserves_faint_signal(self):
+        values = [1, 4, 16, 241]
+        for bias in (0, 2**63):
+            write_fits(self.path, [value - bias for value in values], bitpix=64, extra={'BZERO': str(bias)})
+            # These are the same physical counts stored with two different zero points.
+            self.assertEqual(png_pixels(self.render(self.path, mode='stretch'))[2], bytes([38, 186, 3, 11]))
+
     def test_invalid_and_blank_pixels(self):
         write_fits(self.path, [float("nan"), float("inf"), 2, 3], bitpix=-32)
         self.assertEqual(png_pixels(self.render(self.path))[2][2:], b"\0\0")
@@ -121,3 +128,108 @@ class NativeDisplayTests(unittest.TestCase):
         _, _, balanced = png_pixels(self.render(self.path, neutralize=True))
         self.assertNotEqual(default, self.render(self.path, neutralize=True))
         self.assertLessEqual(max(balanced[:3]) - min(balanced[:3]), 1)
+
+    def test_downsampling_preserves_subpixel_stars_and_source_bytes(self):
+        # One bright pixel per 2x2 footprint. The old centre-point sampling
+        # missed every star; area averaging yields 255 / 4 in every output pixel.
+        values = [255 if y == 0 and x % 2 == 0 else 0
+                  for y in range(2) for x in range(1920)]
+        write_fits(self.path, values, 1920, 2, bitpix=8)
+        original = self.path.read_bytes()
+        width, height, pixels = png_pixels(self.render(self.path, mode="linear"))
+        self.assertEqual((width, height), (960, 1))
+        self.assertEqual(pixels, bytes([64]) * 960)
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_fractional_area_weights_preserve_surface_brightness(self):
+        # 1440 -> 960 has 1.5-pixel footprints: both halves of [0, 255, 0]
+        # have mean 85. A box with rounded boundaries would alternate 128 / 0.
+        values = [0, 255, 0] * 480 * 3
+        write_fits(self.path, values, 1440, 3, bitpix=8)
+        width, height, pixels = png_pixels(self.render(self.path, mode="linear"))
+        self.assertEqual((width, height), (960, 2))
+        self.assertEqual(pixels, bytes([85]) * (960 * 2))
+
+    def test_bayer_downsampling_keeps_channels_separate(self):
+        values = []
+        for y in range(4):
+            for x in range(3840):
+                color = "RGGB"[(y % 2) * 2 + x % 2]
+                signal = x // 2 % 2 == 0 and y // 2 == 0
+                values.append({"R": 255, "G": 128, "B": 0}[color] if signal else 0)
+        write_fits(self.path, values, 3840, 4, bitpix=8, extra={"BAYERPAT": "'RGGB'"})
+        width, height, pixels = png_pixels(self.render(self.path, mode="linear"))
+        self.assertEqual((width, height), (960, 1))
+        self.assertEqual(pixels, bytes([64, 32, 0]) * 960)
+
+    def test_invalid_pixels_do_not_darken_resampled_neighbors(self):
+        values = [float("nan") if x < 2 or x % 2 == 0 else .5
+                  for y in range(2) for x in range(1920)]
+        write_fits(self.path, values, 1920, 2, bitpix=-32)
+        _, _, pixels = png_pixels(self.render(self.path, mode="linear"))
+        self.assertEqual(pixels, bytes([0]) + bytes([128]) * 959)
+
+    def test_statistics_find_valid_pixels_between_invalid_columns(self):
+        # 32000 pixels used to select every second pixel for statistics, so
+        # bad even columns caused a false "no valid pixels" error.
+        write_fits(self.path, [float("nan"), .2] * 16000, 400, 80, bitpix=-32)
+        _, _, pixels = png_pixels(self.render(self.path, mode="linear"))
+        self.assertEqual(pixels, bytes([0, 51]) * 16000)
+
+    def test_rgb_with_one_invalid_plane_still_previews_valid_channels(self):
+        write_fits(self.path, [.1, .2, .3, .4] + [float("nan")] * 4 + [0, .1, .2, .3],
+                   channels=3, bitpix=-32)
+        _, _, pixels = png_pixels(self.render(self.path, mode="linear", neutralize=True))
+        self.assertEqual(pixels, bytes([77, 0, 51, 102, 0, 77, 26, 0, 0, 51, 0, 26]))
+
+    def test_out_of_range_bitpix_cannot_wrap_into_supported_type(self):
+        write_fits(self.path, [0, 1, 2, 3], bitpix=8, extra={"BITPIX": "4294967304"})
+        with self.assertRaisesRegex(ValueError, "不支持"):
+            self.render(self.path)
+
+    def test_image_extension_does_not_inherit_primary_pixel_scaling(self):
+        write_fits(self.path, [0, .25, .5, 1], bitpix=-32)
+        image = self.path.read_bytes().replace(
+            b"SIMPLE  = T".ljust(80), b"XTENSION= 'IMAGE'".ljust(80), 1)
+        primary = "".join(card.ljust(80) for card in (
+            "SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 0", "BSCALE  = 100",
+            "BZERO   = 65535", "BAYERPAT= 'RGGB'", "END")).encode().ljust(2880, b" ")
+        self.path.write_bytes(primary + image)
+        self.assertEqual(png_pixels(self.render(self.path, mode="linear"))[2],
+                         bytes([128, 255, 0, 64]))
+
+    def test_extreme_finite_float64_range_does_not_overflow_to_black(self):
+        write_fits(self.path, [-1e308, 0, 1e308, 5e307], bitpix=-64)
+        self.assertEqual(png_pixels(self.render(self.path, mode="linear"))[2],
+                         bytes([255, 191, 0, 128]))
+
+    def test_extreme_bscale_preserves_relative_brightness(self):
+        # Actual pixels are finite although the theoretical signed 16-bit
+        # endpoints times BSCALE overflow double. A change of units must not
+        # change the rendered image, including negative scale and large BZERO.
+        for scale, zero in ((1, 0), (1, 10), (-1, 10)):
+            for mode in ("linear", "auto", "stretch"):
+                with self.subTest(scale=scale, zero=zero, mode=mode):
+                    write_fits(self.path, [0, 1, 2, 3], extra={
+                        "BSCALE": str(scale), "BZERO": str(zero)})
+                    expected = png_pixels(self.render(self.path, mode=mode))
+                    write_fits(self.path, [0, 1, 2, 3], extra={
+                        "BSCALE": str(scale * 1e307), "BZERO": str(zero * 1e307)})
+                    self.assertEqual(png_pixels(self.render(self.path, mode=mode)), expected)
+
+    def test_bayer_invalid_green_retains_its_valid_sample_weight(self):
+        # Adjacent CFA cells contain green [1, NaN] and [0, 0]. The output
+        # averages the three valid source samples (1/3), not cell means (1/2).
+        values = []
+        for y in range(2):
+            for x in range(3840):
+                first_cell = x // 2 % 2 == 0
+                if first_cell and y == 0 and x % 2 == 1:
+                    values.append(1)
+                elif first_cell and y == 1 and x % 2 == 0:
+                    values.append(float("nan"))
+                else:
+                    values.append(0)
+        write_fits(self.path, values, 3840, 2, bitpix=-32, extra={"BAYERPAT": "'RGGB'"})
+        self.assertEqual(png_pixels(self.render(self.path, mode="linear"))[2],
+                         bytes([0, 85, 0]) * 960)

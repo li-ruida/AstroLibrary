@@ -93,7 +93,7 @@ class NativeAPITests(unittest.TestCase):
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
             self.port = s.getsockname()[1]
-        env = dict(os.environ, ASTROLIBRARY_APP_TOKEN=self.token, PATH='/nonexistent')
+        env = dict(os.environ, ASTROLIBRARY_APP_TOKEN=self.token, PATH='/nonexistent', TZ='Asia/Shanghai')
         self.process = subprocess.Popen([BINARY, 'serve', '--library', self.library, '--data-dir', self.data, '--cache-dir', self.root/'cache', '--web-root', ROOT/'web', '--port', str(self.port)], env=env, stdout=self.log, stderr=self.log)
         end = time.monotonic()+10
         while time.monotonic()<end:
@@ -158,6 +158,45 @@ class NativeAPITests(unittest.TestCase):
         self.assertEqual(self.request('POST', '/api/settings', {'large':'x'*150000}, native=True)[0], 413)
         self.assertEqual(self.request('GET', '/api/app/health')[0], 403)
 
+    def test_native_read_rejects_wrong_token_without_browser_fallback(self):
+        status, settings, _ = self.request('GET', '/api/settings', native=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(settings['source'], str(self.library))
+        for token in ('stale-instance-token', ''):
+            status, body, _ = self.request('GET', '/api/settings',
+                                           headers={'X-AstroLibrary-App-Token':token})
+            self.assertEqual(status, 403, body)
+            self.assertNotIn('source', body)
+        # An ordinary browser without a supplied native credential keeps its
+        # existing authentication behavior when browser account protection is off.
+        self.assertEqual(self.request('GET', '/api/settings')[0], 200)
+
+    def test_second_server_cannot_share_an_existing_listener(self):
+        second_library = self.root/'other-gallery'; second_library.mkdir()
+        command = [BINARY, 'serve', '--host', '127.0.0.1', '--port', str(self.port),
+                   '--library', second_library, '--data-dir', self.root/'second-data',
+                   '--cache-dir', self.root/'second-cache', '--web-root', ROOT/'web']
+        second = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            try:
+                _, error = second.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.fail('a second backend was allowed to share the active listener')
+            self.assertGreater(second.returncode, 0, error)
+            self.assertIn('无法监听端口', error.decode())
+            self.assertIsNone(self.process.poll())
+            for _ in range(5):
+                status, settings, _ = self.request('GET', '/api/settings', native=True)
+                self.assertEqual(status, 200, settings)
+                self.assertEqual(settings['source'], str(self.library))
+        finally:
+            if second.poll() is None:
+                second.terminate()
+                try:
+                    second.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    second.kill(); second.communicate()
+
     def test_library_matches_reference_and_lazy_sub_groups(self):
         self.post('/api/settings', {'editedSource': str(self.edited)})
         _, library, _ = self.request('GET','/api/library')
@@ -190,6 +229,142 @@ class NativeAPITests(unittest.TestCase):
             self.assertEqual(self.request('POST','/api/rating',{**p,'rating':invalid},native=True)[0],400)
         self.assertEqual(self.request('POST','/api/rating',{**p,'scope':'/old'},native=True)[0],400)
         self.assertEqual(self.request('POST','/api/workflow',{'target':'M31','changes':{'stage':'oops'}},native=True)[0],400)
+
+    def test_capture_times_are_validated_and_fallbacks_identified(self):
+        folder = self.library/'Dates'; folder.mkdir()
+        cases = [
+            ('2026-09-01T12:30:00+05:30', '2026-09-01T15:00:00+08:00', 'fits'),
+            ('2026-09-01T12:30:00-0730', '2026-09-02T04:00:00+08:00', 'fits'),
+            ('2026-09-01T12:30:00.123Z', '2026-09-01T20:30:00.123+08:00', 'fits'),
+            ('2026-02-30T12:30:00', '2026-09-01T12:00:00+08:00', 'filename'),
+            ('2026-09-01T12:30:00+99:00', '2026-09-01T12:00:00+08:00', 'filename'),
+            ('2026-09-01T12:30:00garbage', '2026-09-01T12:00:00+08:00', 'filename'),
+            ('2026-09-01T12:30:00+08:75', '2026-09-01T12:00:00+08:00', 'filename'),
+        ]
+        for index, (date, _, _) in enumerate(cases):
+            write_fits(folder/f'frame_20260901-120000_{index}.fit', [0, 1, 2, 3],
+                       extra={'DATE-OBS':f"'{date}'", 'CREATOR':"'Siril'", 'TELESCOP':"'ZWO Seestar S50'"})
+        invalid = folder/'frame_20260230-120000.fit'
+        write_fits(invalid, [0, 1, 2, 3], extra={'DATE-OBS':"'invalid'"})
+        os.utime(invalid, (1704067200, 1704067200))
+        fallback = folder/'alternate.fit'
+        write_fits(fallback, [0, 1, 2, 3], extra={'DATE-OBS':"'invalid'", 'DATE-EXP':"'2026-09-02T00:00:00Z'"})
+        items = {i['id']:i for i in self.request('GET','/api/library?refresh=1')[1]['items']}
+        for index, (_, captured, source) in enumerate(cases):
+            with self.subTest(index=index):
+                item = items[f'Dates/frame_20260901-120000_{index}.fit']
+                self.assertEqual((item['capturedAt'], item['captureTimeSource']), (captured, source))
+                self.assertEqual(item['device'], 'Seestar S50')
+        self.assertEqual(items['Dates/frame_20260230-120000.fit']['capturedAt'], '2024-01-01T08:00:00+08:00')
+        self.assertEqual(items['Dates/frame_20260230-120000.fit']['captureTimeSource'], 'modified')
+        self.assertEqual(items['Dates/alternate.fit']['capturedAt'], '2026-09-02T08:00:00+08:00')
+        self.assertEqual(items['Dates/alternate.fit']['captureTimeSource'], 'fits')
+
+    def test_fractional_capture_times_order_frames_within_the_same_second(self):
+        folder = self.library/'Timing'; folder.mkdir()
+        for name, fraction in [('a_early', '125000'), ('z_late', '875'), ('m_submillisecond', '125001')]:
+            write_fits(folder/f'{name}.fit', [0, 1, 2, 3],
+                       extra={'DATE-OBS':f"'2026-09-01T00:00:00.{fraction}Z'"})
+        items = [i for i in self.request('GET','/api/library?refresh=1')[1]['items'] if i['category']=='Timing']
+        self.assertEqual([i['name'] for i in items], ['z_late', 'm_submillisecond', 'a_early'])
+        self.assertEqual(items[0]['capturedAt'], '2026-09-01T08:00:00.875+08:00')
+        self.assertEqual(items[1]['capturedAt'], '2026-09-01T08:00:00.125001+08:00')
+        self.assertEqual(items[2]['capturedAt'], '2026-09-01T08:00:00.125+08:00')
+        self.assertGreater(items[0]['captureTimestamp'], items[1]['captureTimestamp'])
+        self.assertGreater(items[1]['captureTimestamp'], items[2]['captureTimestamp'])
+
+    def test_uppercase_fits_sidecars_supply_photo_metadata(self):
+        sidecar = self.library/'M 31 - 仙女座'/'uppercase.FITS'
+        write_fits(sidecar, [0, 1, 2, 3], extra={'DATE-OBS':"'2026-09-01T00:00:00Z'", 'INSTRUME':"'Camera A'"})
+        sidecar.with_suffix('.JPG').write_bytes(b'preview')
+        items = self.request('GET','/api/library?refresh=1')[1]['items']
+        item = next(i for i in items if i['id'].endswith('uppercase.JPG'))
+        self.assertEqual(item['capturedAt'], '2026-09-01T08:00:00+08:00')
+        self.assertEqual(item['captureTimeSource'], 'fits')
+        self.assertEqual(item['device'], 'Camera A')
+
+    def test_exif_time_fallback_and_rotated_tiff_preview(self):
+        original = (FIXTURES/'oriented-exif.tif').read_bytes()
+        photo = self.library/'MilkyWay'/'clock.tif'
+        photo.write_bytes(original)
+        def capture():
+            items = self.request('GET', '/api/library?refresh=1')[1]['items']
+            return next(i for i in items if i['id'] == 'MilkyWay/clock.tif')
+        item = capture()
+        self.assertEqual((item['capturedAt'], item['captureTimeSource'], item['device'], item['exposure']),
+                         ('2026-11-02T11:30:00.375+08:00', 'exif', 'Fixture Camera', '0.125'))
+        url = item['originalUrl']
+        self.assertEqual(self.request('GET', url, raw=True)[1], original)
+        thumb = url + '?preview=thumb'
+        status, body, headers = self.request('GET', thumb, raw=True)
+        self.assertEqual((status, headers['Content-Type']), (200, 'image/jpeg'))
+        self.assertNotIn(b'Fixture Camera', body)
+        # The encoded 800 x 400 TIFF has orientation 6. Its 640px JPEG must be portrait.
+        self.assertIn(b'\xff\xc0\x00\x11\x08' + struct.pack('>HH', 640, 320), body)
+        etag = headers['ETag']
+        self.assertEqual(self.request('GET', thumb, headers={'If-None-Match':etag}, raw=True)[0], 304)
+        status, display, headers = self.request('GET', url+'?preview=display', headers={'If-None-Match':etag}, raw=True)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(headers['ETag'], etag)
+        self.assertIn(b'\xff\xc0\x00\x11\x08' + struct.pack('>HH', 800, 400), display)
+        self.assertEqual(photo.read_bytes(), original)
+        photo.write_bytes(original.replace(b'-04:00', b'      '))
+        self.assertEqual(capture()['capturedAt'], '2026-11-01T23:30:00.375+08:00')
+        self.assertEqual(capture()['captureTimeSource'], 'exif-local')
+        self.assertEqual(self.request('GET', thumb, headers={'If-None-Match':etag}, raw=True)[0], 200)
+        photo.write_bytes(original.replace(b'2026:11:01', b'2026:02:30'))
+        self.assertEqual(capture()['captureTimeSource'], 'modified')
+        self.assertEqual(self.request('GET', url+'?preview=bad', raw=True)[0], 422)
+        self.post('/api/app/auth', {'enabled':True,'username':'qa','password':'native-password'})
+        self.assertEqual(self.request('GET', thumb, raw=True)[0], 401)
+        self.assertEqual(self.request('GET', thumb, native=True, raw=True)[2]['Cache-Control'], 'no-store')
+
+    def test_curated_exif_survives_master_without_capture_time(self):
+        (self.library/'MilkyWay'/'clock.png').write_bytes(b'no metadata')
+        curated = self.edited/'clock_final.tif'
+        curated.write_bytes((FIXTURES/'oriented-exif.tif').read_bytes())
+        self.post('/api/settings', {'editedSource':str(self.edited)})
+        item = next(i for i in self.request('GET','/api/library')[1]['editedItems'] if i['id'].endswith('clock_final.tif'))
+        self.assertEqual(item['masterId'], 'MilkyWay/clock.png')
+        self.assertEqual((item['captureTimeSource'], item['device']), ('exif', 'Fixture Camera'))
+        self.assertEqual(self.request('GET', item['originalUrl'], raw=True)[1], curated.read_bytes())
+        self.assertEqual(self.request('GET', item['url']+'?preview=display', raw=True)[2]['Content-Type'], 'image/jpeg')
+
+    def test_edited_matching_respects_target_and_ambiguous_capture_names(self):
+        for target, date in [('M 31 - 仙女座', '2026-09-01T00:00:00Z'), ('M 42', '2026-10-01T00:00:00Z')]:
+            folder = self.library/target; folder.mkdir(exist_ok=True)
+            write_fits(folder/'shared.fit', [0, 1, 2, 3], extra={'DATE-OBS':f"'{date}'"})
+            (folder/'shared.jpg').write_bytes(b'preview')
+        (self.edited/'shared_final.jpg').write_bytes(b'ambiguous')
+        (self.edited/'M 31'/'shared_final.jpg').write_bytes(b'scoped')
+        (self.edited/'M310_processed.jpg').write_bytes(b'different target')
+        self.post('/api/settings', {'editedSource':str(self.edited)})
+        items = {i['id']:i for i in self.request('GET','/api/library')[1]['editedItems']}
+        self.assertIsNone(items['edited:shared_final.jpg']['masterId'])
+        scoped = items['edited:M 31/shared_final.jpg']
+        self.assertEqual(scoped['masterId'], 'M 31 - 仙女座/shared.fit')
+        self.assertEqual(scoped['capturedAt'], '2026-09-01T08:00:00+08:00')
+        self.assertEqual(scoped['captureTimeSource'], 'fits')
+        self.assertEqual(items['edited:M310_processed.jpg']['category'], 'M310_processed')
+
+    def test_long_and_extension_headers_keep_observation_metadata(self):
+        def header(fields):
+            cards = ''.join(f'{key:8}= {value}'.ljust(80) for key, value in fields) + 'END'.ljust(80)
+            return cards.encode().ljust((len(cards)+2879)//2880*2880, b' ')
+        image = [('BITPIX','16'), ('NAXIS','2'), ('NAXIS1','2'), ('NAXIS2','2')]
+        long = [('SIMPLE','T'), *image, *((f'KEY{i}',str(i)) for i in range(320)),
+                ('DATE-OBS',"'2026-09-01T00:00:00Z'")]
+        self.fit.write_bytes(header(long)+struct.pack('>4h',0,1,2,3))
+        item = next(i for i in self.request('GET','/api/library?refresh=1')[1]['items'] if i['kind']=='raw')
+        self.assertEqual(item['capturedAt'], '2026-09-01T08:00:00+08:00')
+        primary = [('SIMPLE','T'), ('BITPIX','8'), ('NAXIS','0'), ('EXTEND','T'),
+                   ('DATE-OBS',"'2026-10-01T00:00:00Z'"), ('INSTRUME',"'Extension Camera'")]
+        extension = [('XTENSION',"'IMAGE   '"), *image, ('PCOUNT','0'), ('GCOUNT','1'), ('EXPTIME','120')]
+        self.fit.write_bytes(header(primary)+header(extension)+struct.pack('>4h',0,1,2,3))
+        item = next(i for i in self.request('GET','/api/library?refresh=1')[1]['items'] if i['kind']=='raw')
+        self.assertEqual(item['capturedAt'], '2026-10-01T08:00:00+08:00')
+        self.assertEqual(item['device'], 'Extension Camera')
+        self.assertEqual(item['exposure'], '120')
 
     def test_fit_preview_cache_etag_corruption_clear_and_switch(self):
         url = next(i['url'] for i in self.request('GET','/api/library')[1]['items'] if i['kind']=='raw')
@@ -242,7 +417,7 @@ class NativeAPITests(unittest.TestCase):
         self.assertTrue(preview.startswith(b'\x89PNG\r\n\x1a\n'))
         self.assertGreater(self.request('GET', '/api/fits-cache')[1]['cache']['entries'], entries)
 
-    def test_reuses_python_sample_cache_without_decoding_again(self):
+    def test_rebuilds_legacy_sample_cache_after_sampling_upgrade(self):
         self.stop_server()
         # Inject bytes produced by the removed Python implementation, rebinding
         # only the fingerprint to this disposable source file.
@@ -256,13 +431,15 @@ class NativeAPITests(unittest.TestCase):
             db.execute('CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, kind TEXT NOT NULL, value BLOB NOT NULL, checksum TEXT NOT NULL, size INTEGER NOT NULL, touched REAL NOT NULL)')
             db.execute('DELETE FROM entries')
             db.execute('INSERT INTO entries VALUES(?,?,?,?,?,?)', (key, 'sample', sample, hashlib.sha256(sample).hexdigest(), len(sample), time.time()))
-            db.execute("CREATE TRIGGER no_resample BEFORE INSERT ON entries WHEN NEW.kind='sample' BEGIN SELECT RAISE(ABORT, 'unexpected resample'); END")
         self.start_server()
         url='/api/fits-preview/'+__import__('urllib.parse',fromlist=['quote']).quote(str(self.fit.relative_to(self.library)))+'?brightness=1'
         status, actual, _=self.request('GET',url,raw=True)
         self.assertEqual(status,200,actual)
         self.assertEqual(png_pixels(actual),expected_pixels(REFERENCE['brightPreview']))
         self.assertEqual(self.request('GET','/api/fits-cache')[1]['cache']['error'],'')
+        upgraded = hashlib.sha256(json.dumps(['sample', [3, identity]], separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+        with sqlite3.connect(self.root/'cache/fits-v1.sqlite3') as db:
+            self.assertIsNotNone(db.execute('SELECT key FROM entries WHERE key=?', (upgraded,)).fetchone())
 
     def test_unicode_password_compatibility_and_legacy_iteration_upgrade(self):
         password='星空'*300
@@ -403,6 +580,39 @@ class NativeAPITests(unittest.TestCase):
         self.assertEqual(saved['r2']['secretAccessKey'],'secret-value-123456789')
         for change in ({'publicBaseUrl':'http://localhost:1234'},{'keyPrefix':'a/../b'},{'accountId':'evil.example.com'}):
             self.assertEqual(self.request('POST','/api/settings',{'r2':{**c,**change}},native=True)[0],400)
+
+    def test_remote_links_require_current_library_file_and_account(self):
+        config = {'enabled':False, 'autoUpload':False, 'accountId':'a'*32, 'bucket':'astro-bucket',
+                  'accessKeyId':'A'*20, 'secretAccessKey':'secret-value-123456789',
+                  'publicBaseUrl':'https://images.example.com', 'keyPrefix':'astro/previews'}
+        self.post('/api/settings', {'r2':config})
+        photo = self.fit.with_suffix('.jpg')
+        stat = photo.stat()
+        identity = '\0'.join([str(photo), str(stat.st_size), str(stat.st_mtime_ns), '1600', '82'])
+        relative = str(photo.relative_to(self.library))
+        uri = 'r2://astro-bucket/astro/previews/example.jpg'
+        record = {'itemId':relative, 'fingerprint':hashlib.sha256(identity.encode()).hexdigest(),
+                  'accountId':config['accountId'], 'bucket':config['bucket'], 'remoteUri':uri,
+                  'publicUri':'https://images.example.com/astro/previews/example.jpg'}
+        self.stop_server()
+        (self.data/'r2-mappings.json').write_text(json.dumps({'version':1,'items':{relative:record}}))
+        self.start_server()
+        def current_photo():
+            return next(i for i in self.request('GET','/api/library')[1]['items'] if i['id']==relative)
+        self.assertEqual(current_photo()['remoteUri'], uri)
+        # The same relative filename in another library is a different photo,
+        # even if size and timestamps match the old remote mapping.
+        other = self.root/'another-library'
+        twin = other/relative; twin.parent.mkdir(parents=True)
+        twin.write_bytes(photo.read_bytes())
+        os.utime(twin, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.post('/api/settings', {'libraryPath':str(other)})
+        self.assertNotIn('remoteUri', current_photo())
+        self.post('/api/settings', {'libraryPath':str(self.library), 'r2':{**config,'bucket':'another-bucket'}})
+        self.assertNotIn('remoteUri', current_photo())
+        self.post('/api/settings', {'r2':config})
+        photo.write_bytes(b'changed photograph')
+        self.assertNotIn('remoteUri', current_photo())
 
     def test_invalid_saved_settings_fail_closed_without_overwrite(self):
         self.stop_server()

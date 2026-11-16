@@ -63,10 +63,43 @@ static std::string mime(const fs::path &p) {
         return "application/fits";
     return "application/octet-stream";
 }
+// Browser cards share a bounded ImageIO rendition. The original route without a
+// preview parameter still streams the source file, including its color profile.
+static void servePhotoPreview(const Request &request, Response &response, const fs::path &file,
+                              bool authenticatedLibrary) {
+    try {
+        const std::string variant = request.get_param_value("preview");
+        require(photo(file) && (variant == "thumb" || variant == "display"), "无效的照片预览参数");
+        const auto before = stamp(file);
+        auto etag = "\"" + sha256(J::array({"photo-preview-1", file.string(), before, variant}).dump()) + "\"";
+        if (!authenticatedLibrary && request.get_header_value("If-None-Match") == etag) {
+            response.status = 304;
+        } else {
+            // Bound peak ImageIO decode memory when a grid of large TIFFs is opened.
+            static std::mutex decodeMutex;
+            std::lock_guard lock(decodeMutex);
+            auto bytes = platformJPEG(file, variant == "thumb" ? 640 : 1600);
+            require(before == stamp(file), "图像正在变化，请稍后重试");
+            response.set_content(std::move(bytes), "image/jpeg");
+        }
+        response.set_header("ETag", etag);
+        response.set_header("Cache-Control", authenticatedLibrary ? "no-store" : "private, no-cache");
+    } catch (const std::exception &error) {
+        sendJSON(response, {{"ok", false}, {"error", error.what()}}, 422);
+    }
+}
 int runServer(State &state, const std::string &host, int port) {
     require(loopback(host), "本地服务仅允许监听回环地址");
     require(port >= 1024 && port <= 65535, "端口必须介于 1024 和 65535");
     httplib::Server server;
+    // cpp-httplib defaults to SO_REUSEPORT on macOS. That distributes requests
+    // between independent library processes instead of reporting a port clash.
+    server.set_socket_options([](socket_t descriptor) {
+        require(httplib::set_socket_opt(descriptor, SOL_SOCKET, SO_REUSEADDR, 1), "无法配置本地服务端口");
+#ifdef SO_REUSEPORT
+        require(httplib::set_socket_opt(descriptor, SOL_SOCKET, SO_REUSEPORT, 0), "无法独占本地服务端口");
+#endif
+    });
     server.new_task_queue = [] { return new httplib::ThreadPool(8, 16, 32); };
     server.set_read_timeout(15, 0);
     server.set_write_timeout(15, 0);
@@ -93,6 +126,9 @@ int runServer(State &state, const std::string &host, int port) {
             return denied(421, "拒绝未知 Host");
         if (r.has_header("Transfer-Encoding"))
             return denied(400, "不支持 Transfer-Encoding");
+        if (r.has_header("X-AstroLibrary-App-Token") &&
+            (r.get_header_value_count("X-AstroLibrary-App-Token") != 1 || !native(r)))
+            return denied(403, "App 连接凭据已失效，请重新连接当前服务");
         if (r.method != "GET" && r.method != "HEAD" && !native(r)) {
             auto origin = r.get_header_value("Origin");
             if (!origin.empty() && origin != "http://127.0.0.1:" + std::to_string(port) &&
@@ -251,6 +287,10 @@ int runServer(State &state, const std::string &host, int port) {
             require(fs::is_regular_file(file), "文件不存在");
             if (isMedia)
                 require(media(file), "不是支持的照片文件");
+            if (isMedia && r.has_param("preview")) {
+                servePhotoPreview(r, response, file, s["auth"].value("enabled", false));
+                return;
+            }
             response.set_file_content(file.string(), mime(file));
             if (isMedia && s["auth"].value("enabled", false))
                 response.set_header("Cache-Control", "no-store");

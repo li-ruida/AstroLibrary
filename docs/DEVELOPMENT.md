@@ -7,13 +7,16 @@ Package.swift                 SwiftPM App 工程
 macapp/Sources/                SwiftUI / WebKit、设置与内置服务检测
 macapp/Resources/              AppIcon 资产目录
 native/src/core.*              文件路径、原子写入、密码、导入复制等公共实现
-native/src/fits.cpp            FIT 解码、显示、SQLite 与内存缓存
+native/src/fits.cpp            SQLite 与内存预览缓存
+native/src/fits_reader.cpp     FITS 头、像素解码与面积采样
+native/src/fits_render.cpp     FITS 拉伸与 PNG 输出
 native/src/library.cpp         图库、SUB、修图关联、评分和标签装饰
 native/src/state.*             设置、目录、认证和元数据状态
 native/src/jobs.cpp            缓存、导入、导出、清理和 R2 后台任务
 native/src/server.cpp          受保护的回环 HTTP API
 native/src/main.cpp            CLI：serve / export / auth / render
-native/src/platform.mm         macOS 废纸篓、HTTPS、ImageIO JPEG 桥接
+native/src/platform.mm         macOS 废纸篓、目录与 HTTPS 桥接
+native/src/photo_image.mm      ImageIO 属性读取、方向校正与 JPEG 预览
 native/vendor/                 固定版本第三方源码和许可证
 native/Makefile                C++ 增量构建，产物在 build/native/
 web/                          图库页面与交互
@@ -38,7 +41,9 @@ docs/                         项目文档
 ./script/build_and_run.sh --package              # 只打包 App 和 DMG
 ```
 
-App 脚本先停止旧实例，再编译；`--package` 不启动 App。另支持 `--debug`、`--logs` 和 `--telemetry`。默认端口来自设置，未配置时为 `8765`；CLI `--port` 可临时覆盖。本地工具的 Run 动作可指向同一构建脚本，工具配置不属于源码。
+App 脚本先在独立暂存目录完成编译与签名，再停止本工作目录的旧实例并替换产物；编译失败保留当前 App。`--build-only` 和 `--package` 不停止 App，也不覆盖运行中 bundle 的资源，遇到正在运行的实例时单独保留新构建并打印路径。另支持 `--debug`、`--logs` 和 `--telemetry`。默认端口来自设置，未配置时为 `8765`。本地工具的 Run 动作指向同一构建脚本。
+
+App 与 CLI 均接受 `--data-dir`、`--cache-dir`、`--library`、`--port`。例如 `./script/build_and_run.sh run --data-dir /tmp/astro-review --library /tmp/test-gallery --port 8899`。App 指定独立 data-dir 后，默认缓存、日志、新图库和导出位置都在该目录内；再次启动尊重该目录已保存的图库选择。显式 `--library` 优先于保存配置。
 
 SwiftUI / WebKit 界面程序为 `Contents/MacOS/AstroLibrary`，C++ 后端为 `Contents/MacOS/astrolibrary-backend`。两者必须使用不同名称，兼容 macOS 不区分大小写的磁盘。Objective-C++ 桥接目录选择、废纸篓、NSURLSession HTTPS 和 ImageIO JPEG 编码。
 
@@ -59,6 +64,8 @@ bash -n script/build_and_run.sh
 Python 仅是标准库测试驱动，直接运行发布的 C++ 可执行文件。接口、像素及旧缓存兼容性使用固定合成样本，覆盖范围见 [tests/fixtures/README.md](../tests/fixtures/README.md)。不要用待测实现自动覆盖期望值。原生 HTTP 测试以不存在的 `PATH` 启动服务，在临时图库和缓存上运行。
 
 App 的 `BackendRuntime` 检查 Web 资源和后端可执行权限，在 5 秒内运行 `--self-test`，验证 SHA-256、SQLite、PNG 编码及协议版本 1 / `backend=cpp`。检测不读取个人设置；超时终止。启动后用每次启动的随机令牌请求 `/api/app/health`，避免误认其他服务；异常退出显示日志及重试入口。Swift 测试覆盖真实服务、资源缺失、协议错误、损坏响应和超时。
+
+服务关闭 `SO_REUSEPORT`，同一地址与端口只允许一个实例；端口被占用时后启动的进程明确失败。带有失效、空值或重复 App token 的请求会返回 403（包括 GET），不会降级为普通浏览器请求。原生 App 检查健康响应的后端类型与协议版本，运行中监测子进程退出；WebKit 自身加载失败提供独立的页面重试入口。
 
 R2 配置、密钥不回显和 HEAD/PUT 签名有本地对照测试；真实云端上传和特定磁盘故障仍需对应环境验证。历史性能测量与复测方法集中在 [PERFORMANCE.md](PERFORMANCE.md)。
 
@@ -98,7 +105,7 @@ App 内部本地服务日志位于：
 
 ## FIT 缓存与接口
 
-FIT 持久化缓存由 C++ `FitsCache` 接入。测试以 `--data-dir`、`--cache-dir`、`--web-root` 隔离设置、缓存和资源。继续使用 `fits-v1.sqlite3` 与头/采样版本 1、显示版本 2；缓存键包含文件路径、设备/节点、大小和修改/变更时间。像素缓存采用有界 JSON + zlib float64 数据，不使用可执行序列化。升级解码或显示规则时必须提升对应键中的版本。
+FIT 持久化缓存由 C++ `FitsCache` 接入。测试以 `--data-dir`、`--cache-dir`、`--web-root` 隔离设置、缓存和资源。继续使用 `fits-v1.sqlite3`，头版本为 2、采样与显示版本均为 3；旧版本记录不会复用，会在需要时重建。缓存键包含文件路径、设备/节点、大小和修改/变更时间。像素缓存采用有界 JSON + zlib float64 数据，不使用可执行序列化。升级解码或显示规则时必须提升对应键中的版本。
 
 缓存维护 API：`GET /api/fits-cache` 返回缓存占用与任务状态；`POST /api/fits-cache/clear`、`rebuild`、`cancel` 使用既有本机 Host、认证及 CSRF/App token 校验。操作立即返回，任务后台串行执行，状态读取不等待 FIT 解码。清空通过 SQLite DELETE/VACUUM 处理缓存记录，不删除源文件或设置目录。
 

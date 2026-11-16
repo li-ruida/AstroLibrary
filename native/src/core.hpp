@@ -54,7 +54,8 @@ void platformBrowse(const std::string &url);
 void platformOpen(const fs::path &path);
 void platformTrash(const fs::path &path);
 J platformHTTPS(const std::string &method, const std::string &url, const J &headers, const Bytes &body);
-Bytes platformJPEG(const fs::path &source);
+J photoProperties(const fs::path &path);
+Bytes platformJPEG(const fs::path &source, int maxPixelSize = 1600);
 struct Sample {
     int w = 0, h = 0, c = 0, bitpix = 0;
     J header;

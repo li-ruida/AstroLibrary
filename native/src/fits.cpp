@@ -1,241 +1,13 @@
 #include "core.hpp"
-#include <cstring>
-#include <fcntl.h>
 #include <list>
-#include <regex>
 #include <sqlite3.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 namespace astro {
-static std::string cardValue(const std::string &card) {
-    auto s = trim(card.substr(10));
-    if (s.empty() || s[0] != '\'')
-        return trim(s.substr(0, s.find('/')));
-    std::string out;
-    for (size_t i = 1; i < s.size(); ++i) {
-        if (s[i] == '\'') {
-            if (i + 1 >= s.size() || s[i + 1] != '\'')
-                break;
-            ++i;
-        }
-        out += s[i];
-    }
-    return trim(out);
-}
-static bool readCards(const char *data, size_t len, J &h, bool history) {
-    for (size_t i = 0; i + 80 <= len; i += 80) {
-        std::string card(data + i, 80);
-        for (char &c : card)
-            if ((unsigned char)c > 127)
-                c = '?';
-        auto k = trim(card.substr(0, 8));
-        if (k == "END")
-            return true;
-        if (history && k == "HISTORY")
-            h["_HISTORY"] = h.value("_HISTORY", std::string()) + trim(card.substr(8)) + "\n";
-        if (card.substr(8, 2) == "= ")
-            h[k] = cardValue(card);
-    }
-    return false;
-}
-J fitsHeader(const fs::path &p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f)
-        return J::object();
-    char b[2880 * 8];
-    f.read(b, sizeof(b));
-    J h = J::object();
-    readCards(b, f.gcount(), h, false);
-    return h;
-}
-static double number(const J &h, const char *k, const char *fallback) {
-    std::string s = h.value(k, std::string(fallback));
-    std::replace(s.begin(), s.end(), 'D', 'E');
-    size_t end = 0;
-    double v = std::stod(s, &end);
-    require(end == s.size() && std::isfinite(v), "FITS 数值无效");
-    return v;
-}
-static int64_t integer(const J &h, const std::string &k, const char *fallback = "0") {
-    auto s = h.value(k, std::string(fallback));
-    size_t end;
-    int64_t v = std::stoll(s, &end);
-    require(end == s.size(), "FITS 整数无效");
-    return v;
-}
-struct Mapping {
-    int fd = -1;
-    const unsigned char *data = nullptr;
-    size_t size = 0;
-    explicit Mapping(const fs::path &p) {
-        fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW);
-        require(fd >= 0, "无法打开 FITS");
-        struct stat st{};
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-            close(fd);
-            throw std::runtime_error("FITS 文件无效");
-        }
-        size = st.st_size;
-        void *m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (m == MAP_FAILED) {
-            close(fd);
-            throw std::runtime_error("无法映射 FITS");
-        }
-        data = (const unsigned char *)m;
-        madvise((void *)data, size, MADV_SEQUENTIAL);
-    }
-    ~Mapping() {
-        if (data)
-            munmap((void *)data, size);
-        if (fd >= 0)
-            close(fd);
-    }
-};
-Sample sampleFits(const fs::path &path) {
-    Mapping m(path);
-    J h;
-    uint64_t offset = 0, w = 0, height = 0, planes = 0;
-    int bitpix = 0;
-    bool found = false;
-    auto product = [&](uint64_t a, uint64_t b) {
-        require(b == 0 || a <= uint64_t(m.size) / b, "FITS 维度超过文件大小");
-        return a * b;
-    };
-    for (int hdu = 0; hdu < 64 && !found; hdu++) {
-        h = J::object();
-        bool ended = false;
-        for (int block = 0; block < 256; block++) {
-            require(offset <= m.size && m.size - offset >= 2880, "FITS 头不完整");
-            if (block == 0)
-                require(memcmp(m.data + offset, hdu ? "XTENSION" : "SIMPLE  ", 8) == 0,
-                        "不是有效的 FITS 文件");
-            ended = readCards((const char *)m.data + offset, 2880, h, true);
-            offset += 2880;
-            if (ended)
-                break;
-        }
-        require(ended, "FITS 头过长或缺少 END");
-        bitpix = (int)integer(h, "BITPIX");
-        auto naxis = integer(h, "NAXIS");
-        require(
-            (bitpix == 8 || bitpix == 16 || bitpix == 32 || bitpix == 64 || bitpix == -32 || bitpix == -64) &&
-                naxis >= 0 && naxis <= 9,
-            "不支持的 FITS 像素类型或维度");
-        uint64_t count = naxis ? 1 : 0;
-        std::vector<uint64_t> axes;
-        for (int i = 1; i <= naxis; i++) {
-            auto n = integer(h, "NAXIS" + std::to_string(i));
-            require(n >= 0, "FITS 维度无效");
-            axes.push_back(n);
-            count = product(count, n);
-        }
-        auto pc = integer(h, "PCOUNT"), gc = integer(h, "GCOUNT", "1");
-        require(pc >= 0 && gc >= 1 && uint64_t(pc) <= m.size - count, "FITS 维度无效");
-        auto size = product(product(count + pc, gc), abs(bitpix) / 8);
-        require(offset <= m.size && size <= m.size - offset, "FITS 像素数据不完整");
-        if ((hdu == 0 || h.value("XTENSION", "") == "IMAGE") && count) {
-            require(h.value("GROUPS", "") != "T" && pc == 0 && gc == 1, "暂不支持 FITS 随机组");
-            require(naxis == 2 || (naxis == 3 && (axes[2] == 1 || axes[2] == 3)),
-                    "暂不支持此 FITS 数据立方体");
-            w = axes[0];
-            height = axes[1];
-            planes = naxis == 3 ? axes[2] : 1;
-            found = true;
-            break;
-        }
-        offset += ((size + 2879) / 2880) * 2880;
-    }
-    require(found, "没有可预览的 FITS 图像 HDU");
-    double scale = number(h, "BSCALE", "1"), zero = number(h, "BZERO", "0");
-    std::string pattern = h.value("BAYERPAT", "");
-    pattern.erase(std::remove(pattern.begin(), pattern.end(), ' '), pattern.end());
-    for (char &c : pattern)
-        c = toupper(c);
-    bool bayer =
-        planes == 1 && (pattern == "RGGB" || pattern == "BGGR" || pattern == "GRBG" || pattern == "GBRG");
-    require(!bayer || (w >= 2 && height >= 2), "Bayer 图像尺寸不足");
-    uint64_t lw = bayer ? w / 2 : w, lh = bayer ? height / 2 : height;
-    double ratio = std::min(1.0, 960.0 / std::max(lw, lh));
-    Sample s;
-    s.w = std::max(1, (int)(lw * ratio));
-    s.h = std::max(1, (int)(lh * ratio));
-    s.c = bayer || planes == 3 ? 3 : 1;
-    s.bitpix = bitpix;
-    s.header = h;
-    s.values.resize(size_t(s.w) * s.h * s.c);
-    bool hasBlank = bitpix > 0 && h.contains("BLANK");
-    int64_t blank = hasBlank ? integer(h, "BLANK") : 0;
-    auto pixel = [&](uint64_t x, uint64_t y, int plane) -> double {
-        auto p = m.data + offset + ((uint64_t(plane) * height + y) * w + x) * (abs(bitpix) / 8);
-        uint64_t bits = 0;
-        for (int b = 0; b < abs(bitpix) / 8; b++)
-            bits = (bits << 8) | p[b];
-        double v = 0;
-        if (bitpix > 0) {
-            int64_t n = bitpix == 8    ? int64_t(bits)
-                        : bitpix == 16 ? int16_t(bits)
-                        : bitpix == 32 ? int32_t(bits)
-                                       : int64_t(bits);
-            if (hasBlank && n == blank)
-                return NAN;
-            v = (double)n;
-        } else if (bitpix == -32) {
-            uint32_t b = bits;
-            float f;
-            memcpy(&f, &b, 4);
-            v = f;
-        } else
-            memcpy(&v, &bits, 8);
-        return v * scale + zero;
-    };
-    int xo = ((integer(h, "XBAYROFF") % 2) + 2) % 2, yo = ((integer(h, "YBAYROFF") % 2) + 2) % 2;
-    std::vector<std::pair<int, int>> positions[3];
-    if (bayer)
-        for (int c = 0; c < 3; c++)
-            for (int y = 0; y < 2; y++)
-                for (int x = 0; x < 2; x++)
-                    if (pattern[((y + yo) % 2) * 2 + (x + xo) % 2] == "RGB"[c])
-                        positions[c].push_back({x, y});
-    for (int plane = 0; plane < (bayer ? 1 : s.c); plane++)
-        for (int row = s.h - 1; row >= 0; row--) {
-            uint64_t y = std::min(lh - 1, (uint64_t)((s.h - row - .5) * lh / s.h));
-            for (int col = 0; col < s.w; col++) {
-                uint64_t x = std::min(lw - 1, (uint64_t)((col + .5) * lw / s.w));
-                size_t i = (size_t(row) * s.w + col) * s.c;
-                if (bayer) {
-                    for (int c = 0; c < 3; c++) {
-                        double sum = 0;
-                        int n = 0;
-                        for (auto [dx, dy] : positions[c]) {
-                            double v = pixel(x * 2 + dx, y * 2 + dy, 0);
-                            if (std::isfinite(v)) {
-                                sum += v;
-                                n++;
-                            }
-                        }
-                        s.values[i + c] = n ? sum / n : NAN;
-                    }
-                } else
-                    s.values[i + plane] = pixel(x, y, plane);
-            }
-        }
-    return s;
-}
-void Options::validate() {
-    require(mode == "auto" || mode == "stretch" || mode == "linear", "未知 FIT 预览模式");
-    require(std::isfinite(black) && black >= -3 && black <= 3, "黑场调节必须介于 -3 和 3");
-    require(std::isfinite(brightness) && brightness >= -2 && brightness <= 2, "亮度调节必须介于 -2 和 2");
-    black = std::nearbyint(black * 100) / 100;
-    brightness = std::nearbyint(brightness * 100) / 100;
-}
-static double median(std::vector<double> v) {
-    require(!v.empty(), "FITS 没有有效像素");
-    std::sort(v.begin(), v.end());
-    size_t n = v.size();
-    return n % 2 ? v[n / 2] : v[n / 2 - 1] + (v[n / 2] - v[n / 2 - 1]) * .5;
-}
+// The on-disk envelope remains readable, but algorithm changes must not reuse
+// samples or previews generated with old decoding/display semantics.
+static constexpr int headerVersion = 2, sampleVersion = 3, renderVersion = 3;
 static void be32(Bytes &b, uint32_t v) {
     for (int i = 24; i >= 0; i -= 8)
         b += char(v >> i);
@@ -252,114 +24,6 @@ static Bytes compress(const Bytes &b, int level) {
     require(compress2((Bytef *)out.data(), &n, (const Bytef *)b.data(), b.size(), level) == Z_OK, "压缩失败");
     out.resize(n);
     return out;
-}
-static void chunk(Bytes &out, const char *name, const Bytes &b) {
-    be32(out, b.size());
-    Bytes block = std::string(name, 4) + b;
-    out += block;
-    be32(out, (uint32_t)crc32(0, (const Bytef *)block.data(), block.size()));
-}
-Bytes renderSample(const Sample &s, const Options &input) {
-    Options o = input;
-    o.validate();
-    auto &v = s.values;
-    size_t stride = std::max<size_t>(1, v.size() / s.c / 16000) * s.c;
-    std::vector<double> sampled, levels, finite;
-    for (size_t i = 0; i < v.size(); i += stride) {
-        bool good = true;
-        for (int c = 0; c < s.c; c++)
-            good &= std::isfinite(v[i + c]);
-        if (good)
-            for (int c = 0; c < s.c; c++)
-                sampled.push_back(v[i + c]);
-    }
-    require(!sampled.empty(), "FITS 没有有效像素");
-    auto [mi, ma] = std::minmax_element(sampled.begin(), sampled.end());
-    double low = 0, high = 0;
-    if (s.bitpix > 0) {
-        double scale = number(s.header, "BSCALE", "1"), zero = number(s.header, "BZERO", "0");
-        low = (s.bitpix == 8 ? 0 : -std::pow(2, s.bitpix - 1)) * scale + zero;
-        high = (s.bitpix == 8 ? 255 : std::pow(2, s.bitpix - 1) - 1) * scale + zero;
-        if (low > high)
-            std::swap(low, high);
-        if (*mi >= 0)
-            low = std::max(0.0, low);
-    } else if (*mi >= -.1 && *ma <= 1.1) {
-        low = 0;
-        high = 1;
-    } else if (*mi >= 0 && *ma > 255 && *ma <= 65535) {
-        low = 0;
-        high = 65535;
-    } else {
-        low = std::min(0.0, *mi);
-        high = *ma;
-    }
-    double span = high - low;
-    if (!span)
-        span = 1;
-    for (auto &x : sampled)
-        x = (x - low) / span;
-    for (size_t i = 0; i < sampled.size(); i += s.c) {
-        double sum = 0;
-        for (int c = 0; c < s.c; c++)
-            sum += sampled[i + c];
-        levels.push_back(sum / s.c);
-    }
-    double med = median(levels);
-    std::vector<double> deviations;
-    for (double x : levels)
-        deviations.push_back(abs(x - med));
-    double sigma = 1.4826 * median(deviations);
-    static std::regex processed(
-        "\\b(autostretch|asinh|generalized hyperbolic|histogram transformation|midtone stretch)\\b",
-        std::regex::icase);
-    bool stretch =
-        o.mode == "stretch" || (o.mode == "auto" && med < .08 &&
-                                !std::regex_search(s.header.value("_HISTORY", std::string()), processed));
-    double offsets[3] = {};
-    if (o.neutralize && s.c == 3 && sigma > 0) {
-        for (int c = 0; c < 3; c++) {
-            std::vector<double> b;
-            for (size_t i = 0; i < levels.size(); i++)
-                if (levels[i] <= med)
-                    b.push_back(sampled[i * 3 + c]);
-            offsets[c] = median(b);
-        }
-        double center = (offsets[0] + offsets[1] + offsets[2]) / 3;
-        for (double &x : offsets)
-            x -= center;
-    }
-    double shadow = stretch ? std::max(0.0, med - 2.8 * sigma) : 0;
-    shadow = std::clamp(shadow + o.black * std::max({sigma, abs(med) * .01, 1e-30}), -.5, .99);
-    double x = std::clamp((med - shadow) / (1 - shadow), 1e-300, .999999), target = .1,
-           midtone = x * (target - 1) / (2 * target * x - target - x), gain = std::pow(2, o.brightness);
-    Bytes pixels;
-    pixels.reserve(v.size() + s.h);
-    for (int y = 0; y < s.h; y++) {
-        pixels += char(0);
-        for (int col = 0; col < s.w * s.c; col++) {
-            size_t i = size_t(y) * s.w * s.c + col;
-            double level = 0;
-            if (std::isfinite(v[i])) {
-                level =
-                    std::clamp(((v[i] - low) / span - offsets[i % s.c] - shadow) / (1 - shadow), 0.0, 1.0);
-                if (stretch && level > 0 && level < 1)
-                    level = (midtone - 1) * level / ((2 * midtone - 1) * level - midtone);
-                level = gain * level / (1 + (gain - 1) * level);
-            }
-            pixels += char((unsigned char)std::nearbyint(255 * level));
-        }
-    }
-    Bytes png("\x89PNG\r\n\x1a\n", 8), hdr;
-    be32(hdr, s.w);
-    be32(hdr, s.h);
-    hdr += char(8);
-    hdr += char(s.c == 3 ? 2 : 0);
-    hdr.append(3, 0);
-    chunk(png, "IHDR", hdr);
-    chunk(png, "IDAT", compress(pixels, 3));
-    chunk(png, "IEND", "");
-    return png;
 }
 static Bytes encodeSample(const Sample &s) {
     Bytes meta = J::array({s.w, s.h, s.c, s.header, s.bitpix}).dump();
@@ -630,7 +294,7 @@ static J sourceKey(const fs::path &p) {
 J FitsCache::header(const fs::path &p) {
     std::lock_guard l(impl->mutex);
     auto sk = sourceKey(p);
-    auto key = cacheKey("header", J::array({1, sk}));
+    auto key = cacheKey("header", J::array({headerVersion, sk}));
     auto i = impl->headers.find(key);
     if (i != impl->headers.end())
         return i->second;
@@ -657,7 +321,7 @@ Bytes FitsCache::preview(const fs::path &p, Options o) {
     o.validate();
     std::lock_guard l(impl->mutex);
     auto sk = sourceKey(p);
-    auto pk = cacheKey("png", J::array({1, 2, sk, o.json()}));
+    auto pk = cacheKey("png", J::array({sampleVersion, renderVersion, sk, o.json()}));
     for (auto it = impl->previews.begin(); it != impl->previews.end(); ++it)
         if (it->first == pk) {
             impl->previews.splice(impl->previews.begin(), impl->previews, it);
@@ -665,7 +329,7 @@ Bytes FitsCache::preview(const fs::path &p, Options o) {
         }
     auto b = impl->get(pk, "png");
     if (b.size() < 8 || b.substr(0, 8) != Bytes("\x89PNG\r\n\x1a\n", 8)) {
-        auto key = cacheKey("sample", J::array({1, sk}));
+        auto key = cacheKey("sample", J::array({sampleVersion, sk}));
         auto it =
             std::find_if(impl->samples.begin(), impl->samples.end(), [&](auto &s) { return s.first == key; });
         if (it == impl->samples.end()) {
@@ -729,6 +393,7 @@ std::string FitsCache::etag(const fs::path &p, Options o) {
         std::lock_guard l(impl->mutex);
         gen = impl->generation;
     }
-    return "\"" + cacheKey("etag", J::array({gen, 1, 2, sourceKey(p), o.json()})) + "\"";
+    return "\"" + cacheKey("etag", J::array({gen, sampleVersion, renderVersion, sourceKey(p), o.json()})) +
+           "\"";
 }
 } // namespace astro

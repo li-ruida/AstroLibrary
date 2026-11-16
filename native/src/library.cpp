@@ -1,5 +1,6 @@
+#include "capture_metadata.hpp"
+#include "remote_mapping.hpp"
 #include "state.hpp"
-#include <ctime>
 #include <regex>
 namespace astro {
 static std::string normStem(std::string s) {
@@ -11,60 +12,10 @@ static std::string normStem(std::string s) {
             s.resize(s.size() - suffix.size());
     return s;
 }
-static J metadata(const fs::path &p, const J &h, const J &st) {
-    double timestamp = st[3].get<int64_t>() / 1e9;
-    bool parsed = false;
-    auto date = h.value("DATE-OBS", h.value("DATE-EXP", std::string()));
-    if (!date.empty()) {
-        tm t{};
-        const char *end = strptime(date.c_str(), "%Y-%m-%dT%H:%M:%S", &t);
-        if (!end)
-            end = strptime(date.c_str(), "%Y-%m-%d %H:%M:%S", &t);
-        if (end) {
-            if (*end == '.') {
-                end++;
-                while (isdigit(*end))
-                    end++;
-            }
-            int offset = 0;
-            if (*end == '+' || *end == '-') {
-                int sign = *end++ == '+' ? 1 : -1;
-                int hh = 0, mm = 0;
-                if (sscanf(end, "%2d:%2d", &hh, &mm) == 2 || sscanf(end, "%2d%2d", &hh, &mm) >= 1)
-                    offset = sign * (hh * 3600 + mm * 60);
-            }
-            timestamp = timegm(&t) - offset;
-            parsed = true;
-        }
-    }
-    if (!parsed) {
-        static std::regex r("_(\\d{8})-(\\d{6})");
-        std::smatch m;
-        std::string stem = p.stem();
-        if (std::regex_search(stem, m, r)) {
-            tm t{};
-            std::string text = m[1].str() + m[2].str();
-            if (strptime(text.c_str(), "%Y%m%d%H%M%S", &t)) {
-                t.tm_isdst = -1;
-                timestamp = mktime(&t);
-            }
-        }
-    }
-    auto captured = isoTime(timestamp);
-    auto device = h.value("CREATOR", h.value("TELESCOP", std::string("未知设备")));
-    static const std::regex devicePrefix("^ZWO\\s+");
-    device = trim(std::regex_replace(device, devicePrefix, ""));
-    if (device.empty())
-        device = "未知设备";
-    return {{"capturedAt", captured},
-            {"captureDate", captured.substr(0, 10)},
-            {"device", device},
-            {"filter", trim(h.value("FILTER", std::string()))},
-            {"exposure", trim(h.value("EXPTIME", h.value("EXPOSURE", std::string())))}};
-}
 static void sortItems(J &items) {
-    std::stable_sort(items.begin(), items.end(),
-                     [](const J &a, const J &b) { return a.at("capturedAt") > b.at("capturedAt"); });
+    std::stable_sort(items.begin(), items.end(), [](const J &a, const J &b) {
+        return a.at("captureTimestamp") > b.at("captureTimestamp");
+    });
 }
 J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
     fs::path root = s.at("source").get<std::string>();
@@ -102,10 +53,17 @@ J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
     }
     result["sourceStatus"]["mediaCount"] = paths.size();
     std::map<fs::path, J> headers;
+    std::map<fs::path, fs::path> pairedHeaders;
     for (auto &p : paths)
         if (raw(p)) {
             try {
                 headers[p] = fits->header(p);
+                auto identity = p.parent_path() / p.stem();
+                auto previous = pairedHeaders.find(identity);
+                // Match the real extension spelling (FIT/FITS included). Prefer
+                // .fit consistently when both forms exist alongside a photo.
+                if (previous == pairedHeaders.end() || lower(p.extension()) == ".fit")
+                    pairedHeaders[identity] = p;
             } catch (...) {
             }
         }
@@ -118,9 +76,9 @@ J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
             auto [target, sub] = mediaTarget(rel, merge);
             fs::path hp = p;
             if (!raw(p)) {
-                hp.replace_extension(".fit");
-                if (!headers.count(hp))
-                    hp.replace_extension(".fits");
+                auto paired = pairedHeaders.find(p.parent_path() / p.stem());
+                if (paired != pairedHeaders.end())
+                    hp = paired->second;
             }
             auto h = headers.count(hp) ? headers[hp] : J::object();
             auto id = rel.string();
@@ -136,7 +94,7 @@ J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
                                   "?v=" + std::to_string(st[3].get<int64_t>())},
                       {"originalUrl", "/media/" + urlEncode(id)},
                       {"isSub", sub}};
-            item.update(metadata(p, h, st));
+            item.update(captureMetadata(p, h, st));
             if (sub) {
                 std::string date = item["captureDate"], device = item["device"],
                             groupKey = date + "|" + device;
@@ -151,8 +109,8 @@ J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
                          {"filters", J::array()},
                          {"items", J::array()}};
                 g[kind == "raw" ? "raw" : "photos"] = g[kind == "raw" ? "raw" : "photos"].get<int>() + 1;
-                if (item["filter"] != "" &&
-                    std::find(g["filters"].begin(), g["filters"].end(), item["filter"]) == g["filters"].end())
+                if (item["filter"] != "" && std::find(g["filters"].begin(), g["filters"].end(),
+                                                      item["filter"]) == g["filters"].end())
                     g["filters"].push_back(item["filter"]);
                 g["items"].push_back(item);
                 auto key = kind == "raw" ? "subRaw" : "subPhotos";
@@ -186,12 +144,28 @@ J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
     }
     if (editedStatus["accessible"] == true) {
         fs::path edited = s["editedSource"].get<std::string>();
-        std::map<std::string, J> masters;
+        std::map<std::string, std::vector<J>> masters;
         std::set<std::string> targets;
         for (auto &item : result["items"]) {
             targets.insert(item["category"]);
-            masters[normStem(item["name"])] = item;
+            masters[normStem(item["name"])].push_back(item);
         }
+        auto uniqueMaster = [&](const std::string &stem, const std::string &target) -> J {
+            auto matches = masters.find(stem);
+            if (matches == masters.end())
+                return J();
+            std::map<fs::path, J> captures;
+            for (const auto &item : matches->second) {
+                if (!target.empty() && item["category"] != target)
+                    continue;
+                fs::path id = item["id"].get<std::string>();
+                auto key = id.parent_path() / id.stem();
+                // A FIT and its JPEG are two versions of the same capture.
+                if (!captures.count(key) || item["kind"] == "raw")
+                    captures[key] = item;
+            }
+            return captures.size() == 1 ? captures.begin()->second : J();
+        };
         try {
             for (auto &p : mediaFiles(edited)) {
                 if (!photo(p))
@@ -208,17 +182,23 @@ J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
                         }
                     }
                     auto stem = normStem(p.stem());
+                    master = uniqueMaster(stem, target == "未归类修图" ? "" : target);
+                    if (master.is_object())
+                        target = master["category"];
                     if (target == "未归类修图") {
-                        auto it = masters.find(stem);
-                        if (it != masters.end()) {
-                            master = it->second;
-                            target = master["category"];
-                        } else {
-                            size_t best = 0;
-                            for (auto &t : targets) {
-                                auto n = lower(t);
-                                n.erase(std::remove(n.begin(), n.end(), ' '), n.end());
-                                if (n.size() > best && stem.find(n) != stem.npos) {
+                        size_t best = 0;
+                        auto letterOrDigit = [](char c) {
+                            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+                        };
+                        for (auto &t : targets) {
+                            auto n = normStem(t);
+                            if (n.empty())
+                                continue;
+                            for (auto at = stem.find(n); at != stem.npos; at = stem.find(n, at + 1)) {
+                                bool start = at == 0 || !letterOrDigit(stem[at - 1]);
+                                bool end =
+                                    at + n.size() == stem.size() || !letterOrDigit(stem[at + n.size()]);
+                                if (start && end && n.size() > best) {
                                     best = n.size();
                                     target = t;
                                 }
@@ -238,14 +218,28 @@ J State::scanLibrary(const J &s, const std::shared_ptr<FitsCache> &fits) {
                               {"size", st[2]},
                               {"modified", isoTime(st[3].get<int64_t>() / 1e9, false)},
                               {"url", "/edited-media/" + urlEncode(rel.string())},
+                              {"originalUrl", "/edited-media/" + urlEncode(rel.string())},
                               {"isSub", false},
                               {"isEdited", true},
                               {"masterId", master.is_object() ? master["id"] : J()},
                               {"versionLabel", "精选成片"}};
-                    item.update(metadata(p, J::object(), st));
-                    if (master.is_object())
-                        for (auto key : {"capturedAt", "captureDate", "device", "filter", "exposure"})
-                            item[key] = master[key];
+                    item.update(captureMetadata(p, J::object(), st));
+                    if (master.is_object()) {
+                        // A copied master's filesystem time is weaker than a photo's recorded date.
+                        const auto rank = [](const J &source) {
+                            if (source == "modified") return 0;
+                            if (source == "filename") return 1;
+                            return 2;
+                        };
+                        if (rank(master["captureTimeSource"]) >= rank(item["captureTimeSource"]))
+                            for (auto key : {"capturedAt", "captureDate", "captureTimestamp", "captureTimeSource"})
+                                item[key] = master[key];
+                        if (master["device"] != "未知设备")
+                            item["device"] = master["device"];
+                        for (auto key : {"filter", "exposure"})
+                            if (master[key] != "")
+                                item[key] = master[key];
+                    }
                     result["editedItems"].push_back(item);
                     result["stats"]["editedBytes"] =
                         result["stats"]["editedBytes"].get<int64_t>() + st[2].get<int64_t>();
@@ -280,10 +274,19 @@ void State::decorate(J &p, const J &s, const J &meta) {
         item["ratingScope"] = scope;
         item["tags"] = meta["targetTags"].value(canonical(item["category"]), J::array());
         auto record = records.value(item["id"].get<std::string>(), J::object());
-        if (!record.empty()) {
-            item["remoteUri"] = record.value("remoteUri", "");
-            item["publicUri"] = record.value("publicUri", "");
-            item["remoteUploadedAt"] = record.value("uploadedAt", "");
+        if (!record.empty() && record.value("accountId", J()) == s["r2"]["accountId"] &&
+            record.value("bucket", J()) == s["r2"]["bucket"]) {
+            try {
+                auto st = regularStamp(scope, id);
+                if (record.value("fingerprint", "") == r2PreviewFingerprint(fs::path(scope) / id, st)) {
+                    item["remoteUri"] = record.value("remoteUri", "");
+                    item["publicUri"] = record.value("publicUri", "");
+                    item["remoteUploadedAt"] = record.value("uploadedAt", "");
+                }
+            } catch (...) {
+                // An old mapping is not evidence that a missing/replaced file
+                // has been uploaded. Keep browsing available without its link.
+            }
         }
     };
     for (auto &i : p["items"])
@@ -395,9 +398,7 @@ J State::libraryView(bool refresh, bool full, const std::string &subTarget) {
     p["settings"] = settingsPayload();
     return p;
 }
-J State::library(bool refresh, bool full) {
-    return libraryView(refresh, full, "");
-}
+J State::library(bool refresh, bool full) { return libraryView(refresh, full, ""); }
 J State::subCollection(const std::string &target) {
     require(!target.empty(), "目标不能为空");
     return libraryView(false, false, target);

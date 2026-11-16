@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "remote_mapping.hpp"
 #include <regex>
 namespace astro {
 Cleanup::Cleanup() {
@@ -507,10 +508,7 @@ void State::r2Worker(J c, uint64_t generation, J roots) {
                 auto source = safePath(roots[edited ? "editedSource" : "source"].get<std::string>(),
                                        edited ? id.substr(7) : id);
                 auto st = stamp(source);
-                auto fingerprint =
-                    sha256(source.string() + std::string(1, '\0') + std::to_string(st[2].get<int64_t>()) +
-                           std::string(1, '\0') + std::to_string(st[3].get<int64_t>()) +
-                           std::string(1, '\0') + "1600" + std::string(1, '\0') + "82");
+                auto fingerprint = r2PreviewFingerprint(source, st);
                 auto stem = std::regex_replace(source.stem().string(), std::regex("[^A-Za-z0-9._-]+"), "-");
                 auto a = stem.find_first_not_of("-._"), b = stem.find_last_not_of("-._");
                 stem = a == stem.npos ? "preview" : stem.substr(a, b - a + 1).substr(0, 64);

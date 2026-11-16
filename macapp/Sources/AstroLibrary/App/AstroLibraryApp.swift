@@ -27,6 +27,11 @@ struct AstroLibraryApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let stored = UserDefaults.standard.string(forKey: GalleryAppearance.defaultsKey)
+        NSApp.appearance = stored.flatMap(GalleryAppearance.init(rawValue:))?.nativeAppearance
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)

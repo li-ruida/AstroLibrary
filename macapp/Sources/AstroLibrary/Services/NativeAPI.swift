@@ -84,10 +84,12 @@ struct NativeAPI {
 
 enum APIClientError: LocalizedError {
     case server(String)
+    case unavailable
 
     var errorDescription: String? {
         switch self {
         case .server(let message): message
+        case .unavailable: "本地服务尚未就绪，请返回图库重新启动后再试。"
         }
     }
 }

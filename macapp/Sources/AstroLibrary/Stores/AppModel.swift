@@ -31,20 +31,26 @@ final class AppModel: ObservableObject {
     let appToken = UUID().uuidString
     private let server = LocalServerController()
     private var importMonitor: Task<Void, Never>?
+    private var serverMonitor: Task<Void, Never>?
+    private(set) var logURL = LocalServerController.logURL
+
+    var isReady: Bool { serverState == .ready && serverURL != nil }
 
     func start() async {
         guard serverState == .idle else { return }
         serverState = .starting
         launchMessage = "正在检查原生服务和应用资源…"
-        let port = savedPort()
-        let url = URL(string: "http://127.0.0.1:\(port)")!
         do {
-            try await server.start(port: port, appToken: appToken)
+            let configuration = try AppLaunchConfiguration()
+            logURL = configuration.logURL
+            let url = URL(string: "http://127.0.0.1:\(configuration.port)")!
+            try await server.start(configuration: configuration, appToken: appToken)
             launchMessage = "环境检查通过，正在启动本地照片库…"
             try await waitUntilReady(url)
             serverURL = url
-            serverState = .ready
             settings = try await api.settings()
+            serverState = .ready
+            monitorServer()
         } catch {
             server.stop()
             serverURL = nil
@@ -53,8 +59,12 @@ final class AppModel: ObservableObject {
     }
 
     func retryStart() async {
+        guard serverState != .starting else { return }
+        serverMonitor?.cancel()
+        importMonitor?.cancel()
         server.stop()
         serverURL = nil
+        settings = nil
         serverState = .idle
         await start()
     }
@@ -64,7 +74,7 @@ final class AppModel: ObservableObject {
     }
 
     func loadSettings() async {
-        guard serverURL != nil else { return }
+        guard isReady, !isWorking else { return }
         isWorking = true
         defer { isWorking = false }
         do {
@@ -76,6 +86,7 @@ final class AppModel: ObservableObject {
     }
 
     func saveSettings(_ update: SettingsUpdate) async -> Bool {
+        guard isReady, !isWorking else { notice = APIClientError.unavailable.localizedDescription; return false }
         isWorking = true
         defer { isWorking = false }
         do {
@@ -95,6 +106,7 @@ final class AppModel: ObservableObject {
     }
 
     func updateAuth(enabled: Bool, username: String, password: String) async -> Bool {
+        guard isReady, !isWorking else { notice = APIClientError.unavailable.localizedDescription; return false }
         isWorking = true
         defer { isWorking = false }
         do {
@@ -109,6 +121,7 @@ final class AppModel: ObservableObject {
     }
 
     func testR2(_ update: R2Update) async {
+        guard isReady, !isWorking else { return }
         isWorking = true
         defer { isWorking = false }
         do {
@@ -120,6 +133,7 @@ final class AppModel: ObservableObject {
     }
 
     func syncR2() async {
+        guard isReady, !isWorking else { return }
         isWorking = true
         defer { isWorking = false }
         do {
@@ -132,7 +146,10 @@ final class AppModel: ObservableObject {
     }
 
     private var api: NativeAPI {
-        NativeAPI(baseURL: serverURL!, appToken: appToken)
+        get throws {
+            guard let serverURL else { throw APIClientError.unavailable }
+            return NativeAPI(baseURL: serverURL, appToken: appToken)
+        }
     }
 
     func detectSeestar() async {
@@ -193,7 +210,7 @@ final class AppModel: ObservableObject {
     }
 
     func seestarCleanupAction(_ action: String, token: String = "") async {
-        guard !seestarCleanupPending else { return }
+        guard isReady, !seestarCleanupPending else { return }
         seestarCleanupPending = true
         seestarCleanupError = ""
         defer { seestarCleanupPending = false }
@@ -250,7 +267,7 @@ final class AppModel: ObservableObject {
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
 
-        // Give the local interpreter a moment to bind before the first request.
+        // Give the native listener a moment to bind before the first request.
         try await Task.sleep(for: .milliseconds(100))
         for _ in 0..<24 {
             if server.process?.isRunning != true {
@@ -260,9 +277,11 @@ final class AppModel: ObservableObject {
             request.setValue(appToken, forHTTPHeaderField: "X-AstroLibrary-App-Token")
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.timeoutInterval = 1
-            if let (_, response) = try? await session.data(for: request),
+            if let (data, response) = try? await session.data(for: request),
                let http = response as? HTTPURLResponse,
-               http.statusCode == 200 {
+               http.statusCode == 200,
+               let health = try? JSONDecoder().decode(BackendHealth.self, from: data),
+               health.isCompatible {
                 return
             }
             try await Task.sleep(for: .milliseconds(250))
@@ -270,13 +289,20 @@ final class AppModel: ObservableObject {
         throw ServerLaunchError.stopped("健康检查超时，请确认端口没有被占用。")
     }
 
-    private func savedPort() -> Int {
-        let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/AstroLibrary/settings.json")
-        guard let data = try? Data(contentsOf: path),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let port = object["port"] as? Int,
-              1024...65535 ~= port else { return 8765 }
-        return port
+    private func monitorServer() {
+        serverMonitor?.cancel()
+        serverMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, self.serverState == .ready else { return }
+                if self.server.process?.isRunning != true {
+                    self.importMonitor?.cancel()
+                    self.serverURL = nil
+                    self.settings = nil
+                    self.serverState = .failed("本地服务已停止。可重新启动以恢复浏览。\n\(self.server.failureDetail())")
+                    return
+                }
+            }
+        }
     }
 }

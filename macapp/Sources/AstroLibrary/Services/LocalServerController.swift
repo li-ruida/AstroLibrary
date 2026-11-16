@@ -6,7 +6,8 @@ final class LocalServerController {
     private(set) var process: Process?
     private var terminationObserver: NSObjectProtocol?
     private var launchLogOffset: UInt64 = 0
-    static var logURL: URL {
+    private var activeLogURL = LocalServerController.logURL
+    nonisolated static var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/AstroLibrary/server.log")
     }
 
@@ -17,7 +18,7 @@ final class LocalServerController {
         process?.terminate()
     }
 
-    func start(port: Int, appToken: String) async throws {
+    func start(configuration: AppLaunchConfiguration, appToken: String) async throws {
         guard process?.isRunning != true else { return }
         guard let resources = serverResourcesURL(), let executable = serverExecutableURL() else {
             throw ServerLaunchError.missingResources
@@ -28,14 +29,15 @@ final class LocalServerController {
         task.executableURL = runtime.executable
         task.arguments = [
             "serve", "--web-root", resources.appendingPathComponent("web").path,
-            "--host", "127.0.0.1", "--port", String(port),
-        ]
+            "--host", "127.0.0.1", "--port", String(configuration.port),
+        ] + configuration.backendArguments
         var environment = ProcessInfo.processInfo.environment
         environment["ASTROLIBRARY_APP_TOKEN"] = appToken
         task.environment = environment
         task.currentDirectoryURL = resources
 
-        let logURL = Self.logURL
+        let logURL = configuration.logURL
+        activeLogURL = logURL
         try FileManager.default.createDirectory(
             at: logURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -70,7 +72,7 @@ final class LocalServerController {
 
     func failureDetail() -> String {
         let code = process.map { $0.isRunning ? "" : "退出码 \($0.terminationStatus)。" } ?? ""
-        guard let reader = try? FileHandle(forReadingFrom: Self.logURL) else { return code }
+        guard let reader = try? FileHandle(forReadingFrom: activeLogURL) else { return code }
         defer { try? reader.close() }
         guard let end = try? reader.seekToEnd(), end > launchLogOffset else { return code }
         try? reader.seek(toOffset: max(launchLogOffset, end > 1600 ? end - 1600 : 0))

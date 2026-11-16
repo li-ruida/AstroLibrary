@@ -4,6 +4,7 @@ import AppKit
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @Environment(\.openSettings) private var openSettings
+    @State private var galleryLoadState: GalleryLoadState = .loading
 
     var body: some View {
         Group {
@@ -12,7 +13,23 @@ struct ContentView: View {
                 launchState
             case .ready:
                 if let url = model.serverURL {
-                    WebGalleryView(url: url, reloadToken: model.reloadToken)
+                    WebGalleryView(url: url, reloadToken: model.reloadToken,
+                                   onLoadState: { galleryLoadState = $0 }, openSettings: { openSettings() })
+                        .overlay {
+                            if case .failed(let message) = galleryLoadState {
+                                ContentUnavailableView {
+                                    Label("图库页面未能载入", systemImage: "photo.badge.exclamationmark")
+                                } description: { Text(message) } actions: {
+                                    Button("重新载入") { model.reloadGallery() }.buttonStyle(.borderedProminent)
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity).background(.regularMaterial)
+                            }
+                        }
+                        .overlay(alignment: .top) {
+                            if galleryLoadState == .loading {
+                                ProgressView().controlSize(.small).padding(12).background(.regularMaterial, in: Capsule())
+                            }
+                        }
                 }
             case .failed(let message):
                 failureState(message)
@@ -38,7 +55,7 @@ struct ContentView: View {
                 .controlSize(.large)
             Text(model.launchMessage)
                 .font(.headline)
-            Text("照片和设置只在这台 Mac 上处理")
+            Text("正在连接本地图库，原始照片保持不变")
                 .foregroundStyle(.secondary)
         }
     }
@@ -55,7 +72,7 @@ struct ContentView: View {
                 Task { await model.retryStart() }
             }
             Button("打开设置") { openSettings() }
-            Button("查看服务日志") { NSWorkspace.shared.open(LocalServerController.logURL) }
+            Button("查看服务日志") { NSWorkspace.shared.open(model.logURL) }
         }
     }
 }
