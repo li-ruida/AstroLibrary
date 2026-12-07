@@ -5,7 +5,7 @@ struct BackendRuntime: Sendable {
     let executable: URL
     let version: String
 
-    static let requiredResources = ["web/index.html", "web/appearance.js", "web/gallery-model.js", "web/app.js", "web/sub-frames.js", "web/styles.css", "web/viewer.css"]
+    static let requiredResources = ["web/index.html", "web/appearance.js", "web/gallery-model.js", "web/app.js", "web/sub-frames.js", "web/card-switcher.js", "web/styles.css", "web/viewer.css", "web/card-switcher.css"]
 
     static func detect(executable: URL, resources: URL, timeout: TimeInterval = 5) async throws -> BackendRuntime {
         try await Task.detached(priority: .userInitiated) {

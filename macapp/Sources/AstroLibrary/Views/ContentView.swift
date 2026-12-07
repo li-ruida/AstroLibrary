@@ -55,8 +55,6 @@ struct ContentView: View {
                 .controlSize(.large)
             Text(model.launchMessage)
                 .font(.headline)
-            Text("正在连接本地图库，原始照片保持不变")
-                .foregroundStyle(.secondary)
         }
     }
 

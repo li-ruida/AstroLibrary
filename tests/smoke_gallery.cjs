@@ -48,9 +48,10 @@ async function checkPortraitFrame(label, ratio) {
     return {top: sample(canvas.width / 2, inset), bottom: sample(canvas.width / 2, canvas.height - 1 - inset), side: sample(canvas.width * .1, canvas.height / 2)};
   }, screenshot.toString('base64'));
   check(`${label}: both colored end markers remain visible`, Math.max(...pixels.top) > 100 && Math.max(...pixels.bottom) > 100 && Math.abs(pixels.top[0] - pixels.bottom[0]) > 60 && Math.abs(pixels.top[2] - pixels.bottom[2]) > 60);
-  check(`${label}: portrait uses side letterboxing`, Math.max(...pixels.side) < 25);
+  const background = await page.locator('body').evaluate(el => getComputedStyle(el).backgroundColor.match(/\d+/g).slice(0, 3).map(Number));
+  check(`${label}: portrait padding matches the page background`, pixels.side.every((value, i) => Math.abs(value - background[i]) <= 2));
 }
-await page.goto(baseURL);await ready();await images();
+await page.goto(baseURL);await ready();await page.locator('#grid-view').click();await images();
 const library = await page.evaluate(async () => (await fetch('/api/library')).json());
 check('server uses only the disposable fixture', realpathSync(library.sourceStatus.path) === realpathSync(join(fixtureRoot, 'gallery')));
 check('all photographs are synthetic QA data', library.items.every(item => item.device === 'QA synthetic camera'));
@@ -206,7 +207,7 @@ check('preview retry recovers image',true);
 await page.setViewportSize({width:390,height:844});
 await checkPortraitFrame('mobile', 1.2);
 await page.screenshot({path:join(output, 'mobile.png'),fullPage:true});
-check('narrow summary labels remain visible',await page.locator('.summary-metric > span').evaluateAll(nodes=>nodes.length===4 && nodes.every(el=>el.getBoundingClientRect().width>0)));
+check('narrow result count remains visible',await page.locator('#result-count').isVisible() && await page.locator('#result-count').innerText()==='6 个目标');
 check('narrow layout has no horizontal overflow',await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
 await page.locator('#mobile-menu').click();check('narrow navigation opens',await page.locator('#sidebar').isVisible());
 await page.locator('[data-workspace="favorites"]').click();

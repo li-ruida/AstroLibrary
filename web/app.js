@@ -18,7 +18,8 @@ const state = {
   mergeTargets: true,
   filters: { target: "all", device: "all", tag: "all", rating: "all", dateFrom: "", dateTo: "", sort: "capture_desc" },
   query: "",
-  viewMode: "grid",
+  viewMode: "switcher",
+  switcherId: null,
   imageFit: "contain",
   columns: "auto",
   rows: "auto",
@@ -41,6 +42,7 @@ const { compareCapture, imagePriority, mergeGalleryItems, photoRating, ratingSor
   sourceItems, preferredItems, galleryItems, galleryFacets, visibleItems, sortedItems } = createGalleryModel(state);
 const stageLabels = { todo: "待处理", processing: "处理中", done: "已完成" };
 const $ = (selector) => document.querySelector(selector);
+let unmountSwitcher = null;
 
 function fitsOptionKey(item) { return `${state.settings?.source || ""}|${item.url}`; }
 
@@ -232,14 +234,11 @@ function renderScan(scan = {}) {
   status.title = scan.lastScanAt ? "最近扫描：" + scan.lastScanAt : "尚未完成扫描";
 }
 
-function renderHero(stats) {
-  const targets = new Set([...state.items, ...state.editedItems].map(item => item.category).concat(Object.keys(state.subCollections)));
-  const metrics = [[targets.size, "拍摄目标"], [(stats.raw || 0) + (stats.subRaw || 0), "FITS 文件"], [(stats.photos || 0) + (stats.subPhotos || 0), "普通照片"], [stats.editedPhotos || 0, "精选成片"]];
-  $("#library-summary").innerHTML = metrics.map(([value, label]) => `<span class="summary-metric"><span>${label}</span> <strong>${Number(value).toLocaleString()}</strong></span>`).join("");
+function renderLocation() {
   const status = state.galleryMode === "edited" ? state.editedStatus : state.sourceStatus;
   const path = status?.path || state.settings?.libraryPath || state.settings?.source || "";
   const shortPath = path.split("/").filter(Boolean).slice(-2).join(" / ") || path;
-  $("#library-location").textContent = path ? shortPath + (status?.accessible === false ? " · 目录离线" : "") : "选择一个目录，开始整理观测记录";
+  $("#library-location").textContent = path ? shortPath + (status?.accessible === false ? " · 目录离线" : "") : "未选择目录";
   $("#library-location").title = path;
 }
 
@@ -274,13 +273,13 @@ function removeFilter(key) {
 
 function saveViewPreferences() {
   const { viewMode, imageFit, columns, rows, captionSize } = state;
-  try { localStorage.setItem("astrolibrary.view", JSON.stringify({ viewMode, imageFit, columns, rows, captionSize })); } catch { /* Browsing remains available when storage is restricted. */ }
+  try { localStorage.setItem("astrolibrary.view", JSON.stringify({ version: 2, viewMode, imageFit, columns, rows, captionSize })); } catch { /* Browsing remains available when storage is restricted. */ }
 }
 
 function restoreViewPreferences() {
   try {
     const saved = JSON.parse(localStorage.getItem("astrolibrary.view") || "{}");
-    if (["grid", "list"].includes(saved.viewMode)) state.viewMode = saved.viewMode;
+    if (saved.version === 2 && ["switcher", "grid", "list"].includes(saved.viewMode)) state.viewMode = saved.viewMode;
     // Older catalogues stored thumbnail density before explicit columns were available.
     saved.columns ??= { large: "1", compact: "compact" }[saved.density] || "auto";
     for (const select of document.querySelectorAll("#layout-panel select")) {
@@ -289,14 +288,14 @@ function restoreViewPreferences() {
       select.value = state[key];
     }
   } catch { /* Ignore corrupt or unavailable browser storage. */ }
-  ["grid", "list"].forEach((mode) => {
+  ["switcher", "grid", "list"].forEach((mode) => {
     $("#" + mode + "-view").classList.toggle("is-active", state.viewMode === mode);
     $("#" + mode + "-view").setAttribute("aria-pressed", String(state.viewMode === mode));
   });
 }
 
 function galleryColumns(width) {
-  if (state.viewMode === "list") return 1;
+  if (state.viewMode !== "grid") return 1;
   const narrow = matchMedia("(max-width: 620px)").matches;
   if (state.columns === "auto") return narrow ? 1 : 2;
   if (state.columns === "compact") return narrow ? 2 : Math.max(1, Math.floor((width + 24) / 234));
@@ -310,17 +309,23 @@ function applyGalleryLayout() {
   const columns = galleryColumns(gallery.clientWidth);
   gallery.style.setProperty("--grid-columns", columns);
   gallery.classList.toggle("is-list", state.viewMode === "list");
+  gallery.classList.toggle("is-switcher", state.viewMode === "switcher");
   gallery.classList.toggle("is-compact", state.columns === "compact" || columns > 2);
   gallery.style.setProperty("--image-fit", state.imageFit);
   if (state.captionSize === "auto") gallery.style.removeProperty("--caption-size");
   else gallery.style.setProperty("--caption-size", state.captionSize + "px");
-  $("#grid-columns").disabled = state.viewMode === "list";
+  $("#grid-columns").disabled = state.viewMode !== "grid";
+  $("#grid-rows").disabled = state.viewMode === "switcher";
+  $("#frame-fit").disabled = state.viewMode === "switcher";
   const pageSize = state.rows === "auto" ? 60 : Number(state.rows) * columns;
   $("#layout-summary").textContent = `当前 ${columns} 列，每页最多 ${pageSize} 项`;
+  $("#layout-summary").hidden = state.viewMode === "switcher";
   return pageSize;
 }
 
 function renderGallery() {
+  unmountSwitcher?.();
+  unmountSwitcher = null;
   renderAccess();
   const items = sortedItems(visibleItems());
   const pageSize = applyGalleryLayout();
@@ -328,12 +333,12 @@ function renderGallery() {
   state.galleryPage = Math.floor(state.galleryPage * state.pageSize / pageSize);
   state.pageSize = pageSize;
   const scope = JSON.stringify([state.settings?.source, state.settings?.editedSource, state.mergeTargets, state.galleryMode, state.workspace, state.filters, state.query]);
-  if (scope !== state.pageScope) state.galleryPage = 0;
+  if (scope !== state.pageScope) { state.galleryPage = 0; state.switcherId = null; }
   state.pageScope = scope;
   const pages = Math.ceil(items.length / pageSize);
   state.galleryPage = Math.min(state.galleryPage, Math.max(0, pages - 1));
   const start = state.galleryPage * pageSize;
-  $("#gallery-pages").hidden = pages <= 1;
+  $("#gallery-pages").hidden = state.viewMode === "switcher" || pages <= 1;
   if (pages > 1) {
     $("#gallery-page-position").textContent = `第 ${state.galleryPage + 1} / ${pages} 页 · 共 ${items.length} 项`;
     $('[data-page-step="-1"]').disabled = state.galleryPage === 0;
@@ -372,16 +377,25 @@ function renderGallery() {
     $("#gallery").innerHTML = `<div class="empty-state"><div><span class="empty-orbit">◎</span><h3>${emptyTitle}</h3><p>${emptyMessage}</p><button class="button secondary" ${noLibrary || (state.galleryMode === "edited" && !state.editedItems.length) ? "data-settings" : "data-reset"}>${noLibrary || (state.galleryMode === "edited" && !state.editedItems.length) ? "本地目录与设置" : "清除筛选"}</button></div></div>`;
     return;
   }
-  $("#gallery").innerHTML = items.slice(start, start + pageSize).map((item) => {
+  if (state.viewMode === "switcher") {
+    unmountSwitcher = mountCardSwitcher($("#gallery"), {
+      items, selectedId: state.switcherId, renderCard: renderMediaCard,
+      onSelect: id => { state.switcherId = id; },
+    });
+  } else {
+    $("#gallery").innerHTML = items.slice(start, start + pageSize).map(renderMediaCard).join("");
+  }
+}
+
+function renderMediaCard(item) {
     const w = workflow(item);
     const label = state.mergeTargets && item.category !== "未分类" ? item.category : item.name;
     return `<article class="media-card" data-id="${escapeHtml(item.id)}">
       <button class="photo-preview" data-preview-id="${escapeHtml(item.id)}" aria-label="预览 ${escapeHtml(label)}"><img src="${escapeHtml(thumbnailUrl(item))}" loading="lazy" decoding="async" alt="${escapeHtml(item.name)}" /></button>
       <button class="favorite-button ${w.favorite ? "is-favorite" : ""}" data-favorite-id="${escapeHtml(item.id)}" aria-label="${w.favorite ? "取消收藏" : "收藏"} ${escapeHtml(item.category)}" aria-pressed="${w.favorite}">${w.favorite ? "★" : "☆"}</button>
       <div class="card-body"><div class="card-heading"><button class="card-title" data-info-id="${escapeHtml(item.id)}" title="${escapeHtml(item.name)} · 查看照片详情">${escapeHtml(label)}</button><span class="card-kind">${item.isEdited ? "精选成片" : item.kind === "raw" ? "FITS" : escapeHtml(item.extension.toUpperCase())}</span></div>
-      <div class="card-meta"><span title="${captureSourceLabel(item)}">${escapeHtml(item.captureDate || item.modified?.slice(0, 10) || "未知日期")}${item.captureTimeSource === "modified" ? " *" : ""}</span><span>${escapeHtml(item.device || "未知设备")}</span>${photoRating(item) ? `<span class="card-rating">★ ${photoRating(item)}</span>` : ""}${w.stage !== "todo" ? `<span>${escapeHtml(stageLabels[w.stage] || "")}</span>` : ""}</div></div>
+      <div class="card-meta"><span title="${captureSourceLabel(item)}">${escapeHtml(item.captureDate || item.modified?.slice(0, 10) || "未知日期")}${item.captureTimeSource === "modified" ? " *" : ""}</span><span class="card-device">${escapeHtml(item.device || "未知设备")}</span>${photoRating(item) ? `<span class="card-rating">★ ${photoRating(item)}</span>` : ""}${w.stage !== "todo" && w.stage !== state.workspace ? `<span>${escapeHtml(stageLabels[w.stage] || "")}</span>` : ""}</div></div>
     </article>`;
-  }).join("");
 }
 
 async function saveWorkflow(item, changes) {
@@ -400,10 +414,9 @@ function renderSettings(settings, sourceStatus) {
   if (!settings) return;
   $("#server-port").value = settings.port || 8765;
   $("#export-scope").value = settings.exportScope || "all";
-  const authConfigPath = settings.authConfigPath || "~/Library/Application Support/AstroLibrary/settings.json";
   $("#auth-settings-status").textContent = settings.authEnabled
-    ? `已启用账号保护 · ${settings.authUsername || "本机用户"}；请通过本机配置工具修改。配置文件：${authConfigPath}`
-    : `未启用；网页端不可修改。可通过本机配置工具开启。配置文件：${authConfigPath}`;
+    ? `已启用 · ${settings.authUsername || "本机用户"}`
+    : "未启用";
   $("#logout").hidden = !state.auth.authenticated;
   $("#source-path").value = settings.libraryPath || settings.source || sourceStatus?.path || "";
   $("#seestar-source").value = settings.seestarSource || "";
@@ -413,7 +426,7 @@ function renderSettings(settings, sourceStatus) {
   $("#edited-status").textContent = editedStatus.path ? `${editedStatus.mediaCount || 0} 张精选成片 · ${editedStatus.reason || ""}` : "尚未配置精选成片目录";
   renderR2Settings(settings.r2 || {});
   const tags = settings.tags || [];
-  $("#tag-library").innerHTML = tags.length ? tags.map((tag) => `<button class="tag-chip tag-filter-chip" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`).join("") : `<small>还没有自定义标签，在目标详情中添加即可。</small>`;
+  $("#tag-library").innerHTML = tags.length ? tags.map((tag) => `<button class="tag-chip tag-filter-chip" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`).join("") : `<small>暂无标签</small>`;
   document.querySelectorAll(".tag-filter-chip").forEach((button) => button.addEventListener("click", () => {
     state.filters.tag = button.dataset.tag;
     $("#tag-filter").value = state.filters.tag;
@@ -750,11 +763,11 @@ function renderPhotoDetails(master, collection) {
   const remoteMapping = master.remoteUri ? `<section class="remote-mapping"><div class="details-section-title"><span>Cloudflare R2</span><b>已同步</b></div><code>${escapeHtml(master.remoteUri)}</code>${master.publicUri ? `<a href="${escapeHtml(master.publicUri)}" target="_blank" rel="noreferrer">打开公开预览</a>` : `<small>尚未配置公开访问地址</small>`}</section>` : "";
   $("#details-title").textContent = master.category;
   $("#details-content").innerHTML = `<div class="details-master"><img src="${escapeHtml(thumbnailUrl(master))}" alt="${escapeHtml(master.name)}" /><div><strong>${escapeHtml(master.name)}</strong><p>${escapeHtml(master.captureDate || "未知日期")} · ${escapeHtml(master.device || "未知设备")}</p><small class="capture-source">${captureSourceLabel(master)}${master.captureTimeSource === "modified" ? "，不代表实际拍摄时间" : ""}</small><span>${formatBytes(master.size)} · ${escapeHtml(master.extension.toUpperCase())}</span></div></div>
-    <section class="photo-rating-editor"><div class="details-section-title"><span>照片评分</span><b>仅当前照片</b></div><div id="detail-rating" data-item-id="${escapeHtml(master.id)}" data-scope="${escapeHtml(master.ratingScope || "")}">${ratingEditor(master)}</div></section>
+    <section class="photo-rating-editor"><div class="details-section-title"><span>照片评分</span></div><div id="detail-rating" data-item-id="${escapeHtml(master.id)}" data-scope="${escapeHtml(master.ratingScope || "")}">${ratingEditor(master)}</div></section>
     <section class="workflow-editor"><div class="details-section-title"><span>目标工作流</span><b>同一目标共享</b></div><div class="workflow-controls"><label for="workflow-stage">处理阶段</label><select id="workflow-stage">${Object.entries(stageLabels).map(([key,label]) => `<option value="${key}" ${workflow(master).stage === key ? "selected" : ""}>${label}</option>`).join("")}</select><button id="detail-favorite" class="button secondary">${workflow(master).favorite ? "★ 已收藏" : "☆ 收藏"}</button></div><label class="notes-label" for="workflow-notes">后期备注</label><textarea id="workflow-notes" rows="3" maxlength="4000" placeholder="记录拉伸、去梯度参数，或下一步处理计划…">${escapeHtml(workflow(master).notes)}</textarea><button id="save-workflow" class="button primary">保存工作流</button><div class="capture-facts"><span>曝光 <b>${escapeHtml(master.exposure || "—")}${master.exposure ? " s" : ""}</b></span><span>滤镜 <b>${escapeHtml(master.filter || "—")}</b></span></div></section>
     <a class="button secondary" href="${escapeHtml(master.originalUrl || master.url)}" download>下载原始 ${escapeHtml(master.extension.toUpperCase())}</a>
     ${masterResults}${remoteMapping}
-    <section class="tag-editor"><div class="details-section-title"><span>标签 / 分组</span><b>自定义</b></div><div id="detail-tags" class="detail-tags">${tags.length ? tags.map((tag) => `<button class="tag-chip detail-tag" data-remove-tag="${escapeHtml(tag)}">${escapeHtml(tag)} ×</button>`).join("") : `<small>还没有标签</small>`}</div><div class="tag-input-row"><input id="new-tag" type="text" placeholder="添加标签，例如 最爱、待发布" /><button id="add-tag" class="button secondary">添加</button></div></section>
+    <section class="tag-editor"><div class="details-section-title"><span>标签</span></div><div id="detail-tags" class="detail-tags">${tags.length ? tags.map((tag) => `<button class="tag-chip detail-tag" data-remove-tag="${escapeHtml(tag)}">${escapeHtml(tag)} ×</button>`).join("") : `<small>还没有标签</small>`}</div><div class="tag-input-row"><input id="new-tag" type="text" placeholder="新标签" aria-label="新标签" /><button id="add-tag" class="button secondary">添加</button></div></section>
     <div class="details-section-title"><span>精选成片</span><b>${edited.length} 个版本</b></div>${edited.length ? `<div class="edited-results">${edited.map((version) => `<button class="edited-result" data-edited-id="${escapeHtml(version.id)}"><img loading="lazy" src="${escapeHtml(thumbnailUrl(version))}" alt="${escapeHtml(version.name)}" /><span>${escapeHtml(version.name)}</span></button>`).join("")}</div>` : `<div class="details-empty">尚未导入这个目标的精选成片。</div>`}
     <div class="details-section-title"><span>SUB 拍摄集合</span><b>${collection ? `${collection.raw} FITS · ${collection.photos} 照片` : "0 个文件"}</b></div>
     <div id="session-frames">${groups.length ? "" : '<div class="details-empty">这个目标没有关联的 SUB 集合。</div>'}</div>
@@ -854,12 +867,12 @@ function syncModalState() {
 }
 
 function setViewMode(mode) {
-  state.viewMode = mode === "list" ? "list" : "grid";
+  state.viewMode = ["switcher", "grid", "list"].includes(mode) ? mode : "switcher";
   saveViewPreferences();
-  $("#grid-view").classList.toggle("is-active", state.viewMode === "grid");
-  $("#list-view").classList.toggle("is-active", state.viewMode === "list");
-  $("#grid-view").setAttribute("aria-pressed", String(state.viewMode === "grid"));
-  $("#list-view").setAttribute("aria-pressed", String(state.viewMode === "list"));
+  ["switcher", "grid", "list"].forEach(view => {
+    $("#" + view + "-view").classList.toggle("is-active", state.viewMode === view);
+    $("#" + view + "-view").setAttribute("aria-pressed", String(state.viewMode === view));
+  });
   renderGallery();
 }
 
@@ -1101,7 +1114,7 @@ async function loadLibrary(forceRefresh = false) {
     renderSidebar();
     renderFilters();
     renderSettings(state.settings, library.sourceStatus);
-    renderHero(state.stats);
+    renderLocation();
     updateSectionTitle();
     renderGallery();
   } catch (error) {
@@ -1204,7 +1217,7 @@ async function setGalleryMode(mode) {
   state.galleryMode = mode;
   renderFilters();
   renderSidebar();
-  renderHero(state.stats);
+  renderLocation();
   renderGallery();
   try {
     state.settings = await postJson("/api/settings", { galleryMode: state.galleryMode });
@@ -1234,6 +1247,7 @@ $("#date-to").addEventListener("change", (event) => { state.filters.dateTo = eve
 $("#sort-filter").addEventListener("change", (event) => { state.filters.sort = event.target.value; renderGallery(); });
 $("#grid-view").addEventListener("click", () => setViewMode("grid"));
 $("#list-view").addEventListener("click", () => setViewMode("list"));
+$("#switcher-view").addEventListener("click", () => setViewMode("switcher"));
 $("#clear-filters").addEventListener("click", resetFilters);
 $("#pick-source-banner").addEventListener("click", () => state.galleryMode === "edited" ? selectEditedSource() : selectSource());
 $("#retry-source").addEventListener("click", () => loadLibrary(true));

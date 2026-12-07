@@ -16,35 +16,30 @@ struct GeneralSettings: View {
                     Text("深色").tag(GalleryAppearance.dark)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .onChange(of: appearance) { _, value in NSApp.appearance = value.nativeAppearance }
             }
 
-            Section("本地目录") {
-                pathRow("图库目录", path: $draft.source) { chooseFolder(.source) }
-                Text("选择你存放照片的任意文件夹，包含子目录；不要求 MyWorks。Seestar 同步请使用“Seestar 导入”。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                pathRow("导出副本目录", path: $draft.destination) { chooseFolder(.destination) }
-                Text("仅在导出副本时使用，不决定图库展示内容。")
-                    .font(.caption).foregroundStyle(.secondary)
-                pathRow("精选成片目录", path: $draft.editedSource) { chooseFolder(.edited) }
-                Text("存放处理并挑选好的 JPG、PNG 或 TIFF，可在图库切换到“精选成片”单独浏览。原始图库离线时仍可使用，建议按目标建立子目录。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
             Section("图库") {
+                pathRow("图库目录", path: $draft.source) { chooseFolder(.source) }
+                    .help("包含所选文件夹及其子目录中的照片。")
+                pathRow("精选成片目录", path: $draft.editedSource) { chooseFolder(.edited) }
+                    .help("存放处理后的 JPG、PNG 或 TIFF，可独立于原始图库浏览。")
                 Picker("默认照片版本", selection: $draft.galleryMode) {
                     Text("FIT 优先").tag("auto")
                     Text("原始图像").tag("source")
                     Text("精选成片").tag("edited")
                 }
+                Toggle("每个目标只展示一张代表图", isOn: $draft.mergeTargets)
+                    .help("只改变显示方式，原始文件保持不变。")
+            }
+
+            Section("导出副本") {
+                pathRow("保存目录", path: $draft.destination) { chooseFolder(.destination) }
                 Picker("导出范围", selection: $draft.exportScope) {
                     Text("全部文件（含 SUB）").tag("all")
-                    Text("仅单张成片").tag("single")
+                    Text("仅单张成片（不含 SUB）").tag("single")
                 }
-                Toggle("每个目标只展示一张代表图", isOn: $draft.mergeTargets)
-                Text("只改变图库展示，不会合并或移动磁盘上的文件。")
-                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("本地服务") {
@@ -52,7 +47,7 @@ struct GeneralSettings: View {
                 if !(1024...65535).contains(draft.port) {
                     Text("请输入 1024–65535 之间的端口。").font(.caption).foregroundStyle(.red)
                 }
-                Text("服务始终只绑定 127.0.0.1；修改端口后需重新启动 App。")
+                Text("修改端口后需重启 App。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -139,9 +134,6 @@ struct SecuritySettings: View {
                     .disabled(!draft.authEnabled)
                 SecureField(draft.authWasEnabled ? "新密码（留空以保留）" : "密码（至少 8 位）", text: $draft.authPassword)
                     .disabled(!draft.authEnabled)
-                Text("原生 App 通过一次性本地管理令牌保存设置；令牌只在本次 App 与服务进程中有效，不写入磁盘。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             HStack {
